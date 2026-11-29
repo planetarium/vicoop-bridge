@@ -11,10 +11,17 @@
 // before it has drained. Writes with nothing to charge never wait.
 //
 // The budget is not a hard bound. `charge()` counts bytes without waiting, so
-// writes that use it (status writes of a legacy dispatch, tasks/cancel — any
-// write that re-sends artifacts it read from the row) can push the in-flight
-// total past the budget. Only writes that know their payload before locking
-// the row are held back.
+// the writes that use it can push the in-flight total past the budget: those
+// carry no artifacts themselves but re-send the ones they read from the row
+// (the executor's status/history writes on a legacy dispatch, legacy
+// markExecution, failUnsent, the executor's tasks/cancel write). Only writes
+// that know their payload before locking the row are held back.
+//
+// Which writes those are is decided by the caller, not by whether the
+// artifacts changed: on message/stream the SDK attaches the task's artifacts
+// to every status write once one exists. A replay-capable dispatch skips them
+// through its revision check, but a legacy one sends them, so its heartbeats
+// queue here like any other artifact-bearing write when the budget is full.
 
 const DEFAULT_BUDGET_BYTES = 16 * 1024 * 1024;
 
