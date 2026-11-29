@@ -80,12 +80,22 @@ export const BRIDGE_RESTARTED_ERROR = {
 // Bounded so one boot after a long outage cannot emit an unbounded log line.
 const SAMPLE_SIZE = 20;
 
-// Rows per batch. jsonb_set detoasts and rewrites each whole value (measured
-// ~80 ms for a 3 MB row), so a batch of large rows costs about 2 s — far below
-// any sane VICOOP_DB_STATEMENT_TIMEOUT_MS, and small enough that a cancelled
-// batch wastes little. Small rows take a few ms per batch, so a backlog of
-// thousands still drains within the budget.
+// Largest batch. jsonb_set detoasts and rewrites each whole value (measured
+// ~80 ms for a 3 MB row locally; production rows reach 18 MB on a slower,
+// shared-CPU database), so batches are sized from measured cost rather than
+// fixed — see the sizing rule in reconcileWith. This is only the ceiling.
 export const RECONCILE_BATCH_SIZE = 25;
+
+// Sizing (see reconcileWith). A batch is sized so its estimated cost is at most
+// 1 / SIZE_MARGIN of the budget left, and grows at most GROWTH_FACTOR-fold per
+// batch. A multi-row batch's statement_timeout is capped at
+// max(MIN_MULTI_ROW_CAP_MS, CAP_MARGIN x its estimated cost), so one whose rows
+// turn out much heavier than estimated is cut off early instead of eating the
+// rest of the budget.
+const SIZE_MARGIN = 2;
+const GROWTH_FACTOR = 2;
+const CAP_MARGIN = 4;
+const MIN_MULTI_ROW_CAP_MS = 500;
 
 // Total time startup may spend reconciling. It runs before the HTTP listener
 // and WebSocket server exist, so this is time during which the bridge serves
@@ -125,6 +135,13 @@ export interface OrphanReconciliation {
   // - `error`: a batch failed (earlier batches stay committed).
   outcome: 'drained' | 'locked' | 'budget' | 'error';
   error?: string;
+  // Batches rolled back by their statement_timeout cap (their rows stay for a
+  // later run), and the size of the last one. `lastCutOffSize: 1` with
+  // `reconciled: 0` means the newest orphan alone cannot be rewritten within
+  // the budget: every boot will retry it first and stall behind it, so it needs
+  // a larger budget or a manual fix.
+  cutOffBatches: number;
+  lastCutOffSize: number | null;
 }
 
 export interface ReconcileOptions {
@@ -132,6 +149,20 @@ export interface ReconcileOptions {
   budgetMs?: number;
   // Injectable clock for tests.
   now?: () => number;
+}
+
+// One claimed-and-failed row, as a batch reports it.
+export interface ReconciledRow {
+  task_id: string;
+  previous_state: string;
+  has_offering: boolean;
+}
+
+// The two database operations the loop needs. Injectable so the sizing logic
+// can be tested against simulated row costs.
+export interface ReconcileOps {
+  batch(size: number, timeoutMs: number): Promise<ReconciledRow[]>;
+  count(): Promise<number>;
 }
 
 /**
@@ -255,7 +286,43 @@ export async function reconcileOrphanedTasks(
   sql: Sql,
   opts: ReconcileOptions = {},
 ): Promise<OrphanReconciliation> {
-  const batchSize = opts.batchSize ?? RECONCILE_BATCH_SIZE;
+  return reconcileWith({
+    batch: (size, timeoutMs) => reconcileOrphanedTaskBatch(sql, size, timeoutMs),
+    count: () => countOrphanedTasks(sql),
+  }, opts);
+}
+
+/**
+ * The batching loop.
+ *
+ * Sizing rule. Nothing is known about row cost up front, and newest-first puts
+ * whatever this restart orphaned — possibly the heaviest rows — in the first
+ * batch, so a fixed first batch can be cut off and roll back, reconciling
+ * nothing on every boot. Instead:
+ * - Probe with ONE row, its statement_timeout capped only by the budget left.
+ *   Any row that can be rewritten within the budget therefore commits, so a
+ *   boot always makes progress unless the newest row alone exceeds the budget
+ *   (reported via `lastCutOffSize: 1`).
+ * - Size each later batch from the LAST committed batch's per-row cost (not an
+ *   average: the newest-first order is not by size, and the most recent
+ *   measurement is the best guess for the rows next to it): as many rows as
+ *   fit in 1/SIZE_MARGIN of the budget left, at most GROWTH_FACTOR times the
+ *   previous batch, at most RECONCILE_BATCH_SIZE, at least 1. Gradual growth
+ *   bounds what a light probe can mislead: the batch after a 1-row probe has
+ *   at most 2 rows. A heavy probe only shrinks batches; it never stops the
+ *   run, since a 1-row batch is always attempted while budget is left.
+ * - Cap a multi-row batch's statement_timeout at CAP_MARGIN x its estimated
+ *   cost (at least MIN_MULTI_ROW_CAP_MS). If its rows are much heavier than
+ *   estimated it is cut off early with budget to spare, and the run falls back
+ *   to a 1-row batch (uncapped but for the budget) and grows again.
+ * The ordinary restart — a few small rows — drains in about log2(n) + 1
+ * round trips (1, 2, 4, … rows).
+ */
+export async function reconcileWith(
+  ops: ReconcileOps,
+  opts: ReconcileOptions = {},
+): Promise<OrphanReconciliation> {
+  const batchSize = Math.max(1, opts.batchSize ?? RECONCILE_BATCH_SIZE);
   const budgetMs = opts.budgetMs ?? RECONCILE_BUDGET_MS;
   const now = opts.now ?? Date.now;
   const deadline = now() + budgetMs;
@@ -267,12 +334,15 @@ export async function reconcileOrphanedTasks(
     batches: 0,
     remaining: null,
     outcome: 'drained',
+    cutOffBatches: 0,
+    lastCutOffSize: null,
   };
   // How the loop ended, before `remaining` is known.
   let stop: 'short' | 'budget' | 'error' = 'short';
-  // Observed cost of committed batches, to size the next one.
-  let spentMs = 0;
-  let spentRows = 0;
+  // Per-row cost of the last committed batch; undefined until one commits, or
+  // after a cut-off (forcing the next batch back to a single row).
+  let perRowMs: number | undefined;
+  let previousSize = 0;
   for (;;) {
     const startedAt = now();
     const left = deadline - startedAt;
@@ -280,38 +350,42 @@ export async function reconcileOrphanedTasks(
       stop = 'budget';
       break;
     }
-    // A batch cut off by the budget rolls back entirely, wasting its time. Once
-    // a batch has committed, shrink the next one to the rows the remaining
-    // budget is estimated to cover at the observed per-row cost, and do not
-    // start one that cannot fit even a single row. Only ever reduces work; the
-    // per-batch statement_timeout still guards an estimate that is too low
-    // (rows differ in size, and the newest-first order is not by size).
-    let size = batchSize;
-    if (spentRows > 0) {
-      const perRowMs = spentMs / spentRows;
-      if (perRowMs > left) {
+    const size = perRowMs === undefined ? 1 : Math.max(1, Math.min(
+      batchSize,
+      previousSize * GROWTH_FACTOR,
+      Math.floor(left / (SIZE_MARGIN * Math.max(perRowMs, 1e-3))),
+    ));
+    const timeoutMs = Math.ceil(size === 1 || perRowMs === undefined
+      ? left
+      : Math.min(left, Math.max(MIN_MULTI_ROW_CAP_MS, CAP_MARGIN * size * perRowMs)));
+    let rows;
+    try {
+      rows = await ops.batch(size, timeoutMs);
+    } catch (err) {
+      // 57014 is query_canceled: this batch's statement_timeout cap fired and
+      // it rolled back (earlier batches stay committed).
+      const code = (err as { code?: unknown }).code;
+      if (code !== '57014') {
+        stop = 'error';
+        result.error = truncate(String(err), 500);
+        break;
+      }
+      result.cutOffBatches++;
+      result.lastCutOffSize = size;
+      // A single row cut off had the whole remaining budget (or hit an
+      // operator's tighter statement timeout): nothing smaller is possible.
+      if (size === 1 || deadline - now() <= 0) {
         stop = 'budget';
         break;
       }
-      size = Math.max(1, Math.min(batchSize, Math.floor(left / Math.max(perRowMs, 1e-3))));
-    }
-    let rows;
-    try {
-      rows = await reconcileOrphanedTaskBatch(sql, size, Math.ceil(left));
-    } catch (err) {
-      // 57014 is query_canceled: the per-batch cap fired, i.e. the budget ran
-      // out mid-batch. That batch rolled back; earlier ones are committed.
-      const code = (err as { code?: unknown }).code;
-      if (code === '57014' && deadline - now() <= 0) stop = 'budget';
-      else {
-        stop = 'error';
-        result.error = truncate(String(err), 500);
-      }
-      break;
+      // Heavier than estimated: fall back to one row and grow again.
+      perRowMs = undefined;
+      previousSize = 0;
+      continue;
     }
     result.batches++;
-    spentMs += now() - startedAt;
-    spentRows += rows.length;
+    if (rows.length > 0) perRowMs = (now() - startedAt) / rows.length;
+    previousSize = size;
     for (const row of rows) {
       result.reconciled++;
       const state = row.previous_state as keyof OrphanReconciliation['byState'];
@@ -324,7 +398,7 @@ export async function reconcileOrphanedTasks(
     if (rows.length < size) break;
   }
   try {
-    result.remaining = await countOrphanedTasks(sql);
+    result.remaining = await ops.count();
   } catch {
     result.remaining = null;
   }
@@ -364,6 +438,8 @@ export async function reconcileOrphanedTasksAtStartup(
     sampleTaskIds: result.sampleTaskIds,
     remaining: result.remaining,
     batches: result.batches,
+    cutOffBatches: result.cutOffBatches,
+    lastCutOffSize: result.lastCutOffSize,
     outcome: result.outcome,
     ...(result.error !== undefined ? { error: result.error } : {}),
     reason: BRIDGE_RESTARTED_ERROR.code,

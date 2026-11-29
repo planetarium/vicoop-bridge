@@ -18,6 +18,8 @@ import {
   parseReconcileOrphanedTasks,
   reconcileOrphanedTasks,
   reconcileOrphanedTasksAtStartup,
+  reconcileWith,
+  type ReconcileOps,
 } from './orphaned-tasks.js';
 
 test('parseReconcileOrphanedTasks is on unless explicitly switched off', () => {
@@ -346,7 +348,8 @@ test('a backlog larger than one batch is fully reconciled', { skip: !hasDb }, as
     assert.equal(result.outcome, 'drained');
     assert.equal(result.reconciled, 5);
     assert.equal(result.byState.working, 5);
-    assert.equal(result.batches, 3);
+    // 1-row probe, then capped at batchSize: 1 + 2 + 2, and a final empty batch.
+    assert.equal(result.batches, 4);
     assert.equal(result.remaining, 0);
     assert.deepEqual([...result.sampleTaskIds].sort(), [...ids].sort());
     const states = await sql`SELECT DISTINCT state FROM infra.a2a_tasks WHERE owner_agent = ${agentId}`;
@@ -366,30 +369,32 @@ test('an exhausted budget stops, leaves the rest untouched and reports the remai
     const before = await sql<{ task_id: string; task_json: unknown }[]>`
       SELECT task_id, task_json FROM infra.a2a_tasks WHERE owner_agent = ${agentId}`;
     const events = captureLogs(t);
-    // Every clock read advances 600 ms against a 1 s budget: one batch fits.
+    // Every clock read advances 600 ms against a 1 s budget: only the 1-row
+    // probe fits.
     let calls = 0;
     const result = await reconcileOrphanedTasksAtStartup(sql as never, {},
       { batchSize: 2, budgetMs: 1_000, now: () => calls++ * 600 });
     assert.ok(result);
     assert.equal(result.outcome, 'budget');
-    assert.equal(result.reconciled, 2);
+    assert.equal(result.reconciled, 1);
     assert.equal(result.batches, 1);
-    assert.equal(result.remaining, 3);
+    assert.equal(result.remaining, 4);
     const event = events.find(e => e.event === 'orphaned_tasks_reconciled');
     assert.ok(event);
     assert.equal(event.outcome, 'budget');
-    assert.equal(event.reconciled, 2);
-    assert.equal(event.remaining, 3);
+    assert.equal(event.reconciled, 1);
+    assert.equal(event.remaining, 4);
+    assert.equal(event.cutOffBatches, 0);
     const after = await sql<{ task_id: string; state: string; task_json: unknown }[]>`
       SELECT task_id, state, task_json FROM infra.a2a_tasks WHERE owner_agent = ${agentId}`;
     const rest = after.filter(r => r.state === 'working');
-    assert.equal(rest.length, 3);
+    assert.equal(rest.length, 4);
     for (const r of rest) {
       assert.deepEqual(r.task_json, before.find(b => b.task_id === r.task_id)?.task_json);
     }
     // The next boot picks up where this one stopped.
     const next = await reconcileOrphanedTasks(sql as never, { batchSize: 2 });
-    assert.equal(next.reconciled, 3);
+    assert.equal(next.reconciled, 4);
     assert.equal(next.remaining, 0);
   } finally {
     await sql`DELETE FROM infra.a2a_tasks WHERE owner_agent = ${agentId}`;
@@ -397,13 +402,7 @@ test('an exhausted budget stops, leaves the rest untouched and reports the remai
   }
 });
 
-// A clock that returns the given readings in order, then repeats the last one.
-function scriptedClock(readings: number[]): () => number {
-  let i = 0;
-  return () => readings[Math.min(i++, readings.length - 1)]!;
-}
-
-test('a partial run reconciles the most recently active rows first and never starts a batch it cannot finish', {
+test('a partial run reconciles the most recently active rows first', {
   skip: !hasDb,
 }, async () => {
   const sql = postgres(process.env.DATABASE_URL!, { onnotice() {} });
@@ -415,19 +414,20 @@ test('a partial run reconciles the most recently active rows first and never sta
     const fresh = ids[3]!;
     await sql`UPDATE infra.a2a_tasks SET updated_at = now() - interval '30 days'
       WHERE owner_agent = ${agentId} AND task_id <> ${fresh}`;
-    // Readings: deadline, batch 1 start/end (4 rows in 2000 ms = 500 ms/row),
-    // batch 2 start (1000 ms left -> shrunk to 2 rows) and end (2800 ms),
-    // batch 3 start (200 ms left < 467 ms/row -> not started).
+    // Every clock read advances 100 ms against a 500 ms budget: the 1-row probe
+    // costs 100 ms, so the next batch is sized to 1 row (200 ms left, 2x
+    // margin), and then the budget is gone.
+    let calls = 0;
     const result = await reconcileOrphanedTasks(sql as never, {
-      batchSize: 4, budgetMs: 3_000, now: scriptedClock([0, 0, 2000, 2000, 2800]),
+      batchSize: 4, budgetMs: 500, now: () => calls++ * 100,
     });
     assert.equal(result.outcome, 'budget');
     assert.equal(result.batches, 2);
-    assert.equal(result.reconciled, 6);
-    assert.equal(result.remaining, 4);
+    assert.equal(result.reconciled, 2);
+    assert.equal(result.remaining, 8);
     // Newest first, then the tie-breaker (task_id DESC) among the equally old.
     const old = ids.filter(id => id !== fresh).sort().reverse();
-    const expected = [fresh, ...old.slice(0, 5)].sort();
+    const expected = [fresh, old[0]!].sort();
     assert.deepEqual([...result.sampleTaskIds].sort(), expected);
     const failed = await sql<{ task_id: string }[]>`
       SELECT task_id FROM infra.a2a_tasks WHERE owner_agent = ${agentId} AND state = 'failed'`;
@@ -465,4 +465,99 @@ test('rows held by another session are skipped and reported as locked, not drain
     await holder.end();
     await sql.end();
   }
+});
+
+test('an ordinary restart with a few small rows drains in a few batches', { skip: !hasDb }, async () => {
+  const sql = postgres(process.env.DATABASE_URL!, { onnotice() {} });
+  const agentId = `orphaned-small-${randomUUID()}`;
+  try {
+    await ensureSchema(sql as never);
+    await seedBacklog(sql, agentId, 5);
+    const result = await reconcileOrphanedTasks(sql as never);
+    assert.equal(result.outcome, 'drained');
+    assert.equal(result.reconciled, 5);
+    // 1-row probe, then 2, then 4 (2 rows, short): three round trips.
+    assert.equal(result.batches, 3);
+    assert.equal(result.cutOffBatches, 0);
+  } finally {
+    await sql`DELETE FROM infra.a2a_tasks WHERE owner_agent = ${agentId}`;
+    await sql.end();
+  }
+});
+
+// A simulated backlog, newest first, where each row has a rewrite cost in
+// virtual milliseconds. A batch whose total cost exceeds its statement timeout
+// is cut off exactly like Postgres would: the clock advances by the timeout,
+// nothing commits, and it throws query_canceled.
+function simulatedBacklog(costs: number[]) {
+  let clock = 0;
+  const pending = costs.map((cost, i) => ({ id: `r${i}`, cost }));
+  const calls: { size: number; timeoutMs: number; cutOff: boolean }[] = [];
+  const ops: ReconcileOps = {
+    async batch(size, timeoutMs) {
+      const claimed = pending.slice(0, size);
+      const cost = claimed.reduce((sum, row) => sum + row.cost, 0);
+      if (cost > timeoutMs) {
+        clock += timeoutMs;
+        calls.push({ size, timeoutMs, cutOff: true });
+        throw Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' });
+      }
+      clock += cost;
+      pending.splice(0, claimed.length);
+      calls.push({ size, timeoutMs, cutOff: false });
+      return claimed.map(row => ({ task_id: row.id, previous_state: 'working', has_offering: false }));
+    },
+    async count() { return pending.length; },
+  };
+  return { ops, calls, now: () => clock };
+}
+
+test('a backlog whose first full batch exceeds the budget still makes progress, newest first', async () => {
+  // 25 rows of 1 s against a 5 s budget: a fixed first batch of 25 would be
+  // cut off and reconcile nothing on every boot.
+  const sim = simulatedBacklog(Array.from({ length: 25 }, () => 1_000));
+  const result = await reconcileWith(sim.ops, { budgetMs: 5_000, now: sim.now });
+  assert.equal(result.sampleTaskIds[0], 'r0', 'the newest row is reconciled');
+  assert.equal(result.reconciled, 5);
+  assert.equal(result.cutOffBatches, 0);
+  assert.equal(result.outcome, 'budget');
+  assert.equal(result.remaining, 20);
+  assert.equal(sim.calls[0]?.size, 1, 'starts with a 1-row probe');
+});
+
+test('a single row heavier than the whole budget is reported as a stall', async () => {
+  const sim = simulatedBacklog([20_000, 10, 10]);
+  const result = await reconcileWith(sim.ops, { budgetMs: 10_000, now: sim.now });
+  assert.equal(result.reconciled, 0);
+  assert.equal(result.outcome, 'budget');
+  assert.equal(result.cutOffBatches, 1);
+  assert.equal(result.lastCutOffSize, 1);
+  assert.equal(result.remaining, 3);
+  // The probe was given the whole budget before giving up.
+  assert.deepEqual(sim.calls, [{ size: 1, timeoutMs: 10_000, cutOff: true }]);
+});
+
+test('a light probe followed by heavy rows does not start an oversized batch', async () => {
+  // A 5 ms probe, two 3 s rows, then light rows again.
+  const sim = simulatedBacklog([5, 3_000, 3_000, ...Array.from({ length: 10 }, () => 5)]);
+  const result = await reconcileWith(sim.ops, { budgetMs: 10_000, now: sim.now });
+  assert.equal(result.outcome, 'drained');
+  assert.equal(result.reconciled, 13);
+  // The batch after the light probe has at most 2 rows; when its rows turn out
+  // heavy it is cut off at its own small cap, not at the rest of the budget.
+  assert.deepEqual(sim.calls[1], { size: 2, timeoutMs: 500, cutOff: true });
+  const wasted = sim.calls.filter(c => c.cutOff).reduce((sum, c) => sum + c.timeoutMs, 0);
+  assert.equal(wasted, 500);
+  // Heavy rows are then taken one at a time, and batches grow again after.
+  assert.deepEqual(sim.calls.slice(2, 4).map(c => c.size), [1, 1]);
+  assert.ok(sim.calls.every(c => c.size <= 8));
+});
+
+test('a heavy probe shrinks batches but never stops while lighter rows fit', async () => {
+  // A 6 s probe against a 10 s budget, then light rows.
+  const sim = simulatedBacklog([6_000, ...Array.from({ length: 20 }, () => 10)]);
+  const result = await reconcileWith(sim.ops, { budgetMs: 10_000, now: sim.now });
+  assert.equal(result.outcome, 'drained');
+  assert.equal(result.reconciled, 21);
+  assert.equal(result.cutOffBatches, 0);
 });
