@@ -82,9 +82,14 @@ primary_region = "nrt"
   # took 7.3s, i.e. about 0.4s per stored MB; 82 stuck rows took 29.7s in
   # total. Raise it when `orphaned_tasks_reconciled` shows `outcome: "budget"`
   # with `lastCutOffSize: 1` and `reconciled: 0` — the newest orphan alone does
-  # not fit, and every boot would stall on it. Accepted range 1000..120000 ms;
-  # larger values are clamped, and blank, non-numeric, zero, negative or
-  # sub-second values fall back to the default (never "off" — use
+  # not fit, and every boot would stall on it. The same three values appear
+  # when VICOOP_DB_STATEMENT_TIMEOUT_MS is set tighter than that row needs: the
+  # budget never loosens an operator's statement timeout, so raising it does
+  # nothing there and the statement timeout is what has to change.
+  # Accepted range 1000..120000 ms; larger finite values are clamped, and
+  # blank, non-numeric, zero, negative, sub-second or non-finite values (a
+  # numeral too large to represent, e.g. "1e999") fall back to the default
+  # (never "off" — use
   # BRIDGE_RECONCILE_ORPHANED_TASKS for that). The log reports the effective
   # `budgetMs` and `budgetSource`. Deliberately not set here.
 

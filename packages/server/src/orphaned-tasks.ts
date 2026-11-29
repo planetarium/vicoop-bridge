@@ -125,8 +125,10 @@ export const MAX_RECONCILE_BUDGET_MS = 120_000;
  * in registry.ts):
  * - unset / blank → the default (`default`);
  * - not a finite number, or below MIN_RECONCILE_BUDGET_MS (including 0 and
- *   negatives) → the default (`invalid`), never disabled and never unbounded;
- * - above MAX_RECONCILE_BUDGET_MS → the ceiling (`clamped`);
+ *   negatives) → the default (`invalid`), never disabled and never unbounded.
+ *   A numeral too large to represent ("1e999", hundreds of digits) parses to
+ *   Infinity and lands here, not at the ceiling;
+ * - finite and above MAX_RECONCILE_BUDGET_MS → the ceiling (`clamped`);
  * - otherwise the value, floored to whole ms (`env`).
  */
 export function resolveReconcileBudgetMs(raw: string | undefined): {
