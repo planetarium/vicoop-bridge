@@ -18,6 +18,7 @@ import {
 } from './postgres-task-store.js';
 import { ensureSchema, type Sql } from './db.js';
 import { executionWriter, type ExecutionWriter } from './execution-marker.js';
+import { ByteBudgetGate } from './artifact-write-gate.js';
 
 const hasDb = !!process.env.DATABASE_URL;
 
@@ -942,6 +943,231 @@ test('cancellation wins late message writes while superseded executions retain t
       assert.equal(old.status.state, TaskState.FAILED);
       assert.equal((await store.getTask(task.id))?.status.state, TaskState.CANCELED);
     }
+  } finally {
+    await Promise.all(ids.map(id => store.deleteTask(id)));
+    await sql.end();
+  }
+});
+
+// ── Issue #640: write-path memory ───────────────────────────────────────────
+
+test('persisted task JSON is unchanged by serializing once (undefined fields dropped)', { skip: !hasDb }, async () => {
+  const sql = postgres(process.env.DATABASE_URL!, { onnotice() {} });
+  const store = new PostgresTaskStore(sql);
+  let taskId: string | undefined;
+  try {
+    await ensureSchema(sql);
+    const task = await store.createTask({});
+    taskId = task.id;
+    const status = {
+      state: TaskState.WORKING, timestamp: '2026-01-01T00:00:00.000Z',
+      message: { messageId: 'm', role: 'agent', parts: [{ text: 'hi', metadata: undefined }], extensions: undefined },
+    } as unknown as Task['status'];
+    const artifacts = [{
+      artifactId: 'a', name: undefined, description: undefined,
+      parts: [{ raw: 'AAEC', filename: 'f.bin', mediaType: undefined }, { data: { n: 1, skip: undefined, list: [1, undefined] } }],
+    }] as unknown as Task['artifacts'];
+    const history = [{ messageId: 'h', role: 'user', parts: [{ text: 'q' }], metadata: { _principalId: 'eth:0xabc', keep: undefined } }] as unknown as Message[];
+    const returned = await store.updateTask(task.id, { status, artifacts, history, metadata: { visible: 1, gone: undefined } });
+    const [row] = await sql<{ task_json: unknown }[]>`SELECT task_json FROM infra.a2a_tasks WHERE task_id = ${task.id}`;
+    // What the former JSON.parse(JSON.stringify(...)) round trip would have stored.
+    const expected = JSON.parse(JSON.stringify(stripSensitiveMetadata({ ...task, status, artifacts, history, metadata: { visible: 1, gone: undefined } })));
+    assert.deepEqual(row?.task_json, expected);
+    assert.deepEqual(JSON.parse(JSON.stringify(returned)), JSON.parse(JSON.stringify({ ...task, status, artifacts, history, metadata: { visible: 1 } })));
+  } finally {
+    if (taskId) await store.deleteTask(taskId);
+    await sql.end();
+  }
+});
+
+async function storedArtifacts(sql: postgres.Sql, taskId: string): Promise<unknown> {
+  const [row] = await sql<{ artifacts: unknown }[]>`
+    SELECT task_json->'artifacts' AS artifacts FROM infra.a2a_tasks WHERE task_id = ${taskId}`;
+  return row?.artifacts ?? undefined;
+}
+
+test('a marked writer persists artifact changes but leaves unchanged stored artifacts in place', { skip: !hasDb }, async () => {
+  const sql = postgres(process.env.DATABASE_URL!, { onnotice() {} });
+  const store = new PostgresTaskStore(sql);
+  let taskId: string | undefined;
+  try {
+    await ensureSchema(sql);
+    const task = await store.createTask({});
+    taskId = task.id;
+    const snapshot: Task['artifacts'] & object = [];
+    const writer: ExecutionWriter = { message: true };
+    await executionWriter.run(writer, () => store.markExecution(task.id, 'exec-1', snapshot));
+    assert.equal(writer.artifacts, snapshot);
+
+    // (b) an artifact change is persisted.
+    snapshot.push({ artifactId: 'file', parts: [{ raw: 'AAAA', filename: 'f.bin' }] });
+    writer.artifactsRevision = 1;
+    await executionWriter.run(writer, () => store.updateTask(task.id, {
+      status: { state: TaskState.WORKING }, artifacts: [{ artifactId: 'sdk-merge', parts: [{ text: 'ignored' }] }],
+    }));
+    assert.deepEqual(await storedArtifacts(sql, task.id), [{ artifactId: 'file', parts: [{ raw: 'AAAA', filename: 'f.bin' }] }]);
+    assert.equal(writer.persistedArtifactsRevision, 1);
+
+    // (a) A status-only write at the same revision must not touch the stored
+    // artifacts. Tamper with them out of band to prove they are not rewritten.
+    await sql`UPDATE infra.a2a_tasks
+      SET task_json = jsonb_set(task_json, '{artifacts,0,name}', '"kept-in-db"') WHERE task_id = ${task.id}`;
+    const progress = { state: TaskState.WORKING, message: { messageId: 'p', role: 'agent', parts: [{ text: 'tick' }] } } as unknown as Task['status'];
+    const returned = await executionWriter.run(writer, () => store.updateTask(task.id, { status: progress }));
+    assert.equal(returned.artifacts, snapshot, 'caller still sees the in-memory snapshot');
+    assert.equal(returned.status.message?.messageId, 'p');
+    const afterStatus = await store.getTask(task.id);
+    assert.equal(afterStatus?.status.message?.messageId, 'p', 'the status write itself persisted');
+    assert.equal(afterStatus?.artifacts?.[0]?.name, 'kept-in-db', 'stored artifacts were carried over, not re-sent');
+    const [{ state }] = await sql<{ state: string }[]>`SELECT state FROM infra.a2a_tasks WHERE task_id = ${task.id}`;
+    assert.equal(state, TaskState.WORKING);
+
+    // A further change at a new revision rewrites them from the snapshot.
+    (snapshot[0]!.parts as unknown[]).push({ raw: 'BBBB', filename: 'g.bin' });
+    writer.artifactsRevision = 2;
+    const done = await executionWriter.run(writer, () => store.updateTask(task.id, { status: { state: TaskState.COMPLETED } }));
+    assert.equal(done.artifacts, snapshot);
+    const final = await store.getTask(task.id);
+    assert.equal(final?.status.state, TaskState.COMPLETED);
+    assert.equal(final?.artifacts?.[0]?.name, undefined);
+    assert.deepEqual(final?.artifacts?.[0]?.parts, [{ raw: 'AAAA', filename: 'f.bin' }, { raw: 'BBBB', filename: 'g.bin' }]);
+    assert.equal(writer.persistedArtifactsRevision, 2);
+  } finally {
+    if (taskId) await store.deleteTask(taskId);
+    await sql.end();
+  }
+});
+
+test('a carried-over write keeps an absent artifacts key absent', { skip: !hasDb }, async () => {
+  const sql = postgres(process.env.DATABASE_URL!, { onnotice() {} });
+  const store = new PostgresTaskStore(sql);
+  let taskId: string | undefined;
+  try {
+    await ensureSchema(sql);
+    const task = await store.createTask({});
+    taskId = task.id;
+    const writer: ExecutionWriter = { message: true };
+    await executionWriter.run(writer, () => store.markExecution(task.id, 'exec-1', []));
+    for (const state of [TaskState.WORKING, TaskState.WORKING, TaskState.COMPLETED]) {
+      const result = await executionWriter.run(writer, () => store.updateTask(task.id, { status: { state } }));
+      assert.equal(result.artifacts, undefined);
+    }
+    const [row] = await sql<{ has: boolean; state: string }[]>`
+      SELECT task_json ? 'artifacts' AS has, task_json->'status'->>'state' AS state FROM infra.a2a_tasks WHERE task_id = ${task.id}`;
+    assert.deepEqual(row, { has: false, state: TaskState.COMPLETED });
+  } finally {
+    if (taskId) await store.deleteTask(taskId);
+    await sql.end();
+  }
+});
+
+test('stale, superseded and canceled writers still do not persist and return the same views', { skip: !hasDb }, async () => {
+  const sql = postgres(process.env.DATABASE_URL!, { onnotice() {} });
+  const store = new PostgresTaskStore(sql);
+  let taskId: string | undefined;
+  try {
+    await ensureSchema(sql);
+    const task = await store.createTask({});
+    taskId = task.id;
+    const oldSnapshot: NonNullable<Task['artifacts']> = [];
+    const old: ExecutionWriter = { message: true };
+    await executionWriter.run(old, () => store.markExecution(task.id, 'exec-old', oldSnapshot));
+    oldSnapshot.push({ artifactId: 'old', parts: [{ text: 'old output' }] });
+    old.artifactsRevision = 1;
+    await executionWriter.run(old, () => store.updateTask(task.id, { status: { state: TaskState.WORKING } }));
+
+    // A newer dispatch supersedes `old`, and clears the artifacts it stored.
+    const newSnapshot: NonNullable<Task['artifacts']> = [{ artifactId: 'new', parts: [{ raw: 'TkVX' }] }];
+    const current: ExecutionWriter = { message: true };
+    await executionWriter.run(current, () => store.markExecution(task.id, 'exec-new', []));
+    current.artifacts!.push(...newSnapshot);
+    current.artifactsRevision = 1;
+    await executionWriter.run(current, () => store.updateTask(task.id, { status: { state: TaskState.WORKING } }));
+
+    // The superseded writer's view is its own; even its "unchanged" snapshot
+    // (persisted revision == revision) must neither persist nor carry over.
+    assert.equal(old.persistedArtifactsRevision, 1);
+    const superseded = await executionWriter.run(old, () => store.updateTask(task.id, { status: { state: TaskState.FAILED } }));
+    assert.equal(superseded.status.state, TaskState.FAILED);
+    assert.equal(superseded.artifacts, oldSnapshot);
+    // An undispatched request on a dispatched row is skipped as well.
+    const pre = await executionWriter.run({ message: true }, () => store.updateTask(task.id, {
+      status: { state: TaskState.FAILED }, artifacts: [{ artifactId: 'pre', parts: [{ text: 'x' }] }],
+    }));
+    assert.deepEqual(pre.artifacts?.map(a => a.artifactId), ['pre']);
+    let stored = await store.getTask(task.id);
+    assert.equal(stored?.status.state, TaskState.WORKING);
+    assert.deepEqual(stored?.artifacts?.map(a => a.artifactId), ['new']);
+
+    // Canceled: the current writer's late write returns the stored task,
+    // including the stored artifacts, though its lock read skipped them.
+    await store.updateTask(task.id, { status: { state: TaskState.CANCELED } });
+    const canceled = await executionWriter.run(current, () => store.updateTask(task.id, {
+      status: { state: TaskState.COMPLETED }, artifacts: [{ artifactId: 'late', parts: [{ text: 'late' }] }],
+    }));
+    assert.equal(canceled.status.state, TaskState.CANCELED);
+    assert.deepEqual(canceled.artifacts, [{ artifactId: 'new', parts: [{ raw: 'TkVX' }] }]);
+    stored = await store.getTask(task.id);
+    assert.equal(stored?.status.state, TaskState.CANCELED);
+    assert.deepEqual(stored?.artifacts?.map(a => a.artifactId), ['new']);
+
+    // A terminal task wins a new replay-capable dispatch and is returned whole.
+    const late: ExecutionWriter = { message: true };
+    const mark = await executionWriter.run(late, () => store.markExecution(task.id, 'exec-late', []));
+    assert.ok(mark && 'terminal' in mark);
+    assert.deepEqual(mark.terminal.artifacts?.map(a => a.artifactId), ['new']);
+  } finally {
+    if (taskId) await store.deleteTask(taskId);
+    await sql.end();
+  }
+});
+
+test('artifact writes wait for the gate before locking the row; others pass and over-budget writes run alone', { skip: !hasDb }, async () => {
+  const sql = postgres(process.env.DATABASE_URL!, { onnotice() {} });
+  const gate = new ByteBudgetGate(10_000);
+  const store = new PostgresTaskStore(sql, { artifactWriteGate: gate });
+  const ids: string[] = [];
+  try {
+    await ensureSchema(sql);
+    const [task, other] = [await store.createTask({}), await store.createTask({})];
+    ids.push(task.id, other.id);
+    const big = [{ artifactId: 'big', parts: [{ raw: 'A'.repeat(50_000) }] }];
+    const small = [{ artifactId: 'small', parts: [{ raw: 'B'.repeat(6_000) }] }];
+
+    // A single write larger than the whole budget still runs.
+    await store.updateTask(other.id, { status: { state: TaskState.WORKING }, artifacts: big });
+    assert.equal(gate.inFlightBytes, 0, 'released after commit');
+
+    // Saturate the gate, then queue an artifact write behind it.
+    const holder = await gate.acquire(10_000);
+    let settled = false;
+    const queued = store.updateTask(task.id, { artifacts: small })
+      .finally(() => { settled = true; });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(settled, false, 'the artifact write waits for the gate');
+    assert.equal(gate.waiting, 1);
+
+    // Writes that send no artifacts are not held back — including one on the
+    // same row, which proves the waiting write holds no row lock.
+    const statusOnly = await store.updateTask(task.id, {
+      status: { state: TaskState.WORKING, message: msg('progress', 'tick') },
+    });
+    assert.equal(statusOnly.status.message?.messageId, 'progress');
+    const viaMarkedEmpty: ExecutionWriter = { message: true };
+    await executionWriter.run(viaMarkedEmpty, () => store.markExecution(other.id, 'exec', []));
+    await executionWriter.run(viaMarkedEmpty, () => store.updateTask(other.id, { status: { state: TaskState.WORKING } }));
+    assert.equal(settled, false);
+
+    holder();
+    const result = await queued;
+    assert.deepEqual(result.artifacts?.map(a => a.artifactId), ['small']);
+    assert.equal((await store.getTask(task.id))?.status.message?.messageId, 'progress',
+      'the queued write merged on top of the status write that overtook it');
+    assert.equal(gate.inFlightBytes, 0);
+
+    // A failing write releases the gate too.
+    await assert.rejects(store.updateTask('missing-task', { artifacts: small }), /Task not found/);
+    assert.equal(gate.inFlightBytes, 0);
   } finally {
     await Promise.all(ids.map(id => store.deleteTask(id)));
     await sql.end();

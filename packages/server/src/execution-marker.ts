@@ -49,18 +49,33 @@ export function withExecutionMarker(
 //   merged from earlier turns. Legacy dispatches keep the accumulated ones.
 // A skipped write returns the request's own view of the update without
 // persisting it, so a superseded caller still sees its own outcome.
+//
+// `artifacts` is mutated in place by the executor as output streams in, so it
+// carries a revision (issue #640): the executor bumps `artifactsRevision` on
+// every mutation, and the store records in `persistedArtifactsRevision` the
+// revision it last committed for this dispatch. While the two match, a write
+// (typically a status-only progress or heartbeat save) leaves the stored
+// artifacts in place instead of re-sending every Base64 payload.
 export interface ExecutionWriter {
   message?: boolean;
   marked?: boolean;
   dispatchId?: string;
   executionId?: string;
   artifacts?: Artifact[];
+  artifactsRevision?: number;
+  persistedArtifactsRevision?: number;
 }
 export const executionWriter = new AsyncLocalStorage<ExecutionWriter>();
 
 export function markMessageRequest(): void {
   const writer = executionWriter.getStore();
   if (writer) writer.message = true;
+}
+
+// Called by the executor after every in-place change to its artifact snapshot.
+export function noteArtifactsChanged(): void {
+  const writer = executionWriter.getStore();
+  if (writer) writer.artifactsRevision = (writer.artifactsRevision ?? 0) + 1;
 }
 
 export type ExecutionMark =
