@@ -1,5 +1,6 @@
+import { APPROVAL_EXTENSION_URI } from '@vicoop-bridge/protocol';
 import type { Sql } from './db.js';
-import { logEvent } from './log.js';
+import { logEvent, truncate } from './log.js';
 import { terminalErrorMetadata } from './terminal-error.js';
 
 // Startup reconciliation of tasks a previous server process left mid-execution
@@ -8,36 +9,67 @@ import { terminalErrorMetadata } from './terminal-error.js';
 // Everything that keeps an execution alive lives in process memory: the task
 // binding and its sink (registry.ts), the reconnect grace hold, the pending
 // tool approval (tool-approvals.ts) and the inactivity watchdog (executor.ts).
-// When the process dies, none of it survives, so a row it left non-terminal
-// has nobody left to finish it — the replaying client's frames find no binding
-// and are dropped, and `tasks/get` would report `working` forever. Only a later
+// When the process dies, none of it survives, so a row it left executing has
+// nobody left to finish it — the replaying client's frames find no binding and
+// are dropped, and `tasks/get` would report `working` forever. Only a later
 // `tasks/cancel` used to write a terminal, and until then retention
 // (`pruneStaleContexts`) spared the whole context.
 //
 // This relies on the deployment being SINGLE-INSTANCE (fly.toml:
 // `max_machines_running = 1`): when this process boots, no other process can
-// hold a binding, so every actively-executing row is orphaned. Once requests
-// can be served by more than one process (#363 / #399), an executing row may
-// belong to a live sibling and this must be replaced by ownership-aware
-// recovery — keep BRIDGE_RECONCILE_ORPHANED_TASKS in mind when that lands.
+// hold a binding, so every executing row is orphaned. Once requests can be
+// served by more than one process (#363 / #399), an executing row may belong to
+// a live sibling and this must be replaced by ownership-aware recovery — keep
+// BRIDGE_RECONCILE_ORPHANED_TASKS in mind when that lands.
 //
-// Which states are orphaned:
-// - `working`: set by the SDK before it calls the executor and again by
-//   markExecution at dispatch. Either way an in-memory execution was in
-//   progress; its outcome is gone.
-// - `auth-required`: not a resting state on this bridge. The executor's stream
-//   stays open while an in-memory approval (tool-approvals.ts) holds it; that
-//   approval cannot survive a restart ("grants are invalid after a server
-//   restart"), so the execution can never resume.
-// - `submitted`: written by createTask and replaced by `working` (unary) or by
-//   dispatch / an explicit terminal or `input-required` halt (streaming) within
-//   the same request. No code path leaves a task resting in `submitted`, so one
-//   found at boot belongs to a request that died before dispatch.
-// NOT orphaned:
+// Which rows are reconciled. Only the stored row is available, and it does not
+// record whether a status reached the caller as `final`, so the rule is per
+// persisted state:
+// - `working`: written by the SDK before it calls the executor, by
+//   markExecution at dispatch, and by progress checkpoints. Normally an
+//   in-memory execution was in progress and its outcome is gone. A client can
+//   also end a stream with a non-terminal `task.complete` carrying `working`
+//   (TaskCompleteFrame accepts any state; ws.ts pushes it `final: true` and
+//   unbinds), leaving a resting `working` row. That row is indistinguishable
+//   from an orphan and is failed too. Acceptable: no shipped backend does it,
+//   A2A defines `working` as "the agent is processing", not as an interrupted
+//   state a caller is expected to continue, and such a row would otherwise
+//   report `working` forever with nothing left to change it.
+// - `submitted`: written by createTask and replaced within the same request by
+//   `working`, dispatch, a terminal or an `input-required` halt. The same
+//   non-terminal `task.complete` caveat applies, with the same reasoning.
+// - `auth-required` ONLY when the stored status is the one `approvalStatus()`
+//   (tool-approvals.ts) writes for a tool approval — owner and requester
+//   approvals share that registry and that shape. Such a status is held by an
+//   in-memory approval record that cannot survive a restart ("grants are
+//   invalid after a server restart"), so the execution can never resume. The
+//   discriminator is the approval extension entry on `status.message.metadata`
+//   carrying a `requestId` and an `executionId` equal to the task's dispatch
+//   marker (both server-written; see APPROVAL_HELD below).
+// NOT reconciled:
+// - any other `auth-required`: A2A v1.0 treats it as an interrupted state the
+//   caller may continue, and the SDK's `_resolveTaskForMessage` does continue a
+//   resting one (e.g. written by a `task.complete` with that state). A
+//   client-sent non-final `task.status` with `auth-required` is the one such
+//   row that was in fact still executing; it is left alone as well, since it
+//   cannot be told apart and a continuable interrupted state is a truthful
+//   enough answer for `tasks/get`.
 // - `input-required` (x402 payment halt, agent asking for input): the stream
 //   has already ended and a later `message/send` legitimately continues it.
+//   Operation approvals (operations.ts) are persisted in their own table and
+//   gate on `completed` / `input-required`, so they never park a task here.
 // - every terminal state.
-const ORPHANED_STATES = ['submitted', 'working', 'auth-required'] as const;
+//
+// The approval extension entry survives persistence: stripSensitiveMetadata
+// only removes `_`-prefixed keys and the identity-VC key from message metadata.
+const APPROVAL_HELD = (sql: Sql) => sql`(
+  jsonb_typeof(task_json->'status'->'message'->'metadata'->${APPROVAL_EXTENSION_URI}::text->'requestId') = 'string'
+  AND task_json->'status'->'message'->'metadata'->${APPROVAL_EXTENSION_URI}::text->>'executionId'
+    = task_json->'metadata'->${APPROVAL_EXTENSION_URI}::text->>'executionId'
+)`;
+const ORPHANED = (sql: Sql) => sql`(
+  state IN ('submitted', 'working') OR (state = 'auth-required' AND ${APPROVAL_HELD(sql)})
+)`;
 
 export const BRIDGE_RESTARTED_ERROR = {
   code: 'bridge_restarted',
@@ -47,6 +79,22 @@ export const BRIDGE_RESTARTED_ERROR = {
 
 // Bounded so one boot after a long outage cannot emit an unbounded log line.
 const SAMPLE_SIZE = 20;
+
+// Rows per batch. jsonb_set detoasts and rewrites each whole value (measured
+// ~80 ms for a 3 MB row), so a batch of large rows costs about 2 s — far below
+// any sane VICOOP_DB_STATEMENT_TIMEOUT_MS, and small enough that a cancelled
+// batch wastes little. Small rows take a few ms per batch, so a backlog of
+// thousands still drains within the budget.
+export const RECONCILE_BATCH_SIZE = 25;
+
+// Total time startup may spend reconciling. It runs before the HTTP listener
+// and WebSocket server exist, so this is time during which the bridge serves
+// nothing and every client is reconnecting. Steady-state restarts reconcile a
+// handful of rows in milliseconds; the budget only bites on a historical
+// backlog (first deploy), which then shrinks across restarts — the log reports
+// what remains. Each batch's statement_timeout is capped to what is left of the
+// budget, so a batch cannot overrun it.
+export const RECONCILE_BUDGET_MS = 10_000;
 
 /**
  * Parse BRIDGE_RECONCILE_ORPHANED_TASKS. On unless explicitly switched off:
@@ -59,21 +107,36 @@ export function parseReconcileOrphanedTasks(raw: string | undefined): boolean {
 
 export interface OrphanReconciliation {
   reconciled: number;
-  byState: Record<(typeof ORPHANED_STATES)[number], number>;
+  byState: { submitted: number; working: number; 'auth-required': number };
   // Reconciled tasks that still have an x402 offering row (paid or payment in
   // progress). Their settlement is NOT reconciled here; the count exists so an
-  // operator can find them. See the note in reconcileOrphanedTasks.
+  // operator can find them. See the note on reconcileOrphanedTaskBatch.
   withX402Offering: number;
   sampleTaskIds: string[];
+  batches: number;
+  // Rows still matching after the run; null when even counting them failed.
+  remaining: number | null;
+  // `drained`: nothing left; `budget`: stopped on the time budget; `error`: a
+  // batch failed (earlier batches stay committed).
+  outcome: 'drained' | 'budget' | 'error';
+  error?: string;
+}
+
+export interface ReconcileOptions {
+  batchSize?: number;
+  budgetMs?: number;
+  // Injectable clock for tests.
+  now?: () => number;
 }
 
 /**
- * Fail every task row left in an actively-executing state, across ALL agents
- * (and legacy unowned rows), with a terminal `failed` status whose reason is
- * `bridge_restarted`.
+ * Fail one batch of orphaned rows, across ALL agents (and legacy unowned rows),
+ * with a terminal `failed` status whose reason is `bridge_restarted`. Its own
+ * transaction: a later failure never undoes it. `FOR UPDATE SKIP LOCKED` means
+ * it never waits on a row some other session still holds.
  *
- * Done in one SQL statement so `task_json` — which can hold many MiB of Base64
- * attachments per row — is never loaded into Node.
+ * Done in SQL so `task_json` — which can hold many MiB of Base64 attachments
+ * per row — is never loaded into Node.
  *
  * Shape of the terminal, matching what the executor/registry persist for an
  * in-flight failure (failBinding, the `inactivity_timeout` terminal): status
@@ -86,136 +149,186 @@ export interface OrphanReconciliation {
  * guaranteed to be in persisted history. So the message carries the
  * `terminalErrorMetadata` keys (namespaced terminal_error plus the plain
  * `error` fallback) as data, but does NOT declare `extensions` — it never
- * claims an extension the caller may not have activated. Callers without the
- * extension ignore unknown metadata and read the text part; openai-compat
- * readers get the code either way.
+ * claims an extension the caller may not have activated.
  *
  * Fencing: `dispatch_id` is replaced with a fresh value. Every message-request
  * writer is checked against it (execution-marker.ts), so a writer from the dead
- * generation — or anything that still holds its dispatch id — is `superseded`
- * and cannot overwrite this terminal. The public execution marker in
- * `task_json.metadata` is deliberately KEPT: it names the execution that
- * failed, so a client recovering an approval through `tasks/get` sees a marker
- * equal to its approval's executionId and correctly attributes the
- * `bridge_restarted` failure to that execution. (failUnsent clears the marker
- * because its dispatch never reached the agent; here it did.)
+ * generation is `superseded` and cannot overwrite this terminal. The public
+ * execution marker in `task_json.metadata` is deliberately KEPT: it names the
+ * execution that failed, so a client recovering an approval through
+ * `tasks/get` sees a marker equal to its approval's executionId and correctly
+ * attributes the `bridge_restarted` failure to that execution. (failUnsent
+ * clears the marker because its dispatch never reached the agent; here it did.)
  *
  * x402: a paid task's offering is left as it is. An `exact` payer was charged
  * before dispatch and this terminal carries no receipt; the offering keeps its
  * claim (so a resubmission is not charged twice) until the lifecycle TTL sweep.
  * An `upto` authorization was never settled and, per the failed-upto policy,
- * is not charged. `withX402Offering` in the log counts the affected tasks.
+ * is not charged.
  */
-export async function reconcileOrphanedTasks(sql: Sql): Promise<OrphanReconciliation> {
+async function reconcileOrphanedTaskBatch(sql: Sql, batchSize: number, timeoutMs: number) {
   const metadata = sql.json(terminalErrorMetadata(BRIDGE_RESTARTED_ERROR) as Parameters<Sql['json']>[0]);
-  const [row] = await sql<{
-    reconciled: string;
-    submitted: string;
-    working: string;
-    auth_required: string;
-    with_x402_offering: string;
-    sample: string[] | null;
-  }[]>`
-    WITH orphaned AS (
-      SELECT task_id, state AS previous_state,
-        jsonb_build_object(
-          'messageId', task_id || ${'-' + BRIDGE_RESTARTED_ERROR.messageIdSuffix}::text,
-          'role', 'agent',
-          'parts', jsonb_build_array(jsonb_build_object('text', ${BRIDGE_RESTARTED_ERROR.message}::text)),
-          'metadata', ${metadata}::jsonb,
-          'taskId', task_id,
-          'contextId', context_id
-        ) AS message
-      FROM infra.a2a_tasks
-      WHERE state IN ${sql(ORPHANED_STATES as unknown as string[])}
-      FOR UPDATE
-    ),
-    updated AS (
-      UPDATE infra.a2a_tasks AS task SET
-        state = 'failed',
-        dispatch_id = 'bridge_restarted:' || gen_random_uuid()::text,
-        updated_at = now(),
-        task_json = jsonb_set(
-          jsonb_set(
-            task.task_json,
-            '{status}',
-            jsonb_build_object(
-              'state', 'failed',
-              'timestamp', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
-              'message', orphaned.message
-            )
-          ),
-          '{history}',
-          CASE jsonb_typeof(task.task_json->'history')
-            WHEN 'array' THEN task.task_json->'history'
-            ELSE '[]'::jsonb
-          END || jsonb_build_array(orphaned.message)
-        )
-      FROM orphaned
-      WHERE task.task_id = orphaned.task_id
-      RETURNING task.task_id, task.owner_agent, orphaned.previous_state
-    )
-    SELECT
-      count(*) AS reconciled,
-      count(*) FILTER (WHERE previous_state = 'submitted') AS submitted,
-      count(*) FILTER (WHERE previous_state = 'working') AS working,
-      count(*) FILTER (WHERE previous_state = 'auth-required') AS auth_required,
-      count(*) FILTER (WHERE EXISTS (
+  return sql.begin(async (tx) => {
+    // Cap this batch at what is left of the budget, without ever loosening an
+    // operator's tighter VICOOP_DB_STATEMENT_TIMEOUT_MS. Transaction-local.
+    await tx`
+      SELECT set_config('statement_timeout', (
+        CASE WHEN current.ms = 0 OR current.ms > ${timeoutMs}::bigint THEN ${timeoutMs}::bigint ELSE current.ms END
+      )::text, true)
+      FROM (SELECT (extract(epoch FROM current_setting('statement_timeout')::interval) * 1000)::bigint AS ms) AS current
+    `;
+    return tx<{ task_id: string; previous_state: string; has_offering: boolean }[]>`
+      WITH orphaned AS (
+        SELECT task_id, state AS previous_state,
+          jsonb_build_object(
+            'messageId', task_id || ${'-' + BRIDGE_RESTARTED_ERROR.messageIdSuffix}::text,
+            'role', 'agent',
+            'parts', jsonb_build_array(jsonb_build_object('text', ${BRIDGE_RESTARTED_ERROR.message}::text)),
+            'metadata', ${metadata}::jsonb,
+            'taskId', task_id,
+            'contextId', context_id
+          ) AS message
+        FROM infra.a2a_tasks
+        WHERE ${ORPHANED(tx as unknown as Sql)}
+        LIMIT ${batchSize}
+        FOR UPDATE SKIP LOCKED
+      ),
+      updated AS (
+        UPDATE infra.a2a_tasks AS task SET
+          state = 'failed',
+          dispatch_id = 'bridge_restarted:' || gen_random_uuid()::text,
+          updated_at = now(),
+          task_json = jsonb_set(
+            jsonb_set(
+              task.task_json,
+              '{status}',
+              jsonb_build_object(
+                'state', 'failed',
+                'timestamp', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+                'message', orphaned.message
+              )
+            ),
+            '{history}',
+            CASE jsonb_typeof(task.task_json->'history')
+              WHEN 'array' THEN task.task_json->'history'
+              ELSE '[]'::jsonb
+            END || jsonb_build_array(orphaned.message)
+          )
+        FROM orphaned
+        WHERE task.task_id = orphaned.task_id
+        RETURNING task.task_id, task.owner_agent, orphaned.previous_state
+      )
+      SELECT task_id, previous_state, EXISTS (
         SELECT 1 FROM x402_offerings offering
         WHERE offering.task_id = updated.task_id AND offering.agent_id = updated.owner_agent
-      )) AS with_x402_offering,
-      (array_agg(task_id ORDER BY task_id))[1:${SAMPLE_SIZE}] AS sample
-    FROM updated
+      ) AS has_offering
+      FROM updated
+    `;
+  });
+}
+
+async function countOrphanedTasks(sql: Sql): Promise<number> {
+  const [row] = await sql<{ remaining: string }[]>`
+    SELECT count(*) AS remaining FROM infra.a2a_tasks WHERE ${ORPHANED(sql)}
   `;
-  return {
-    reconciled: Number(row?.reconciled ?? 0),
-    byState: {
-      submitted: Number(row?.submitted ?? 0),
-      working: Number(row?.working ?? 0),
-      'auth-required': Number(row?.auth_required ?? 0),
-    },
-    withX402Offering: Number(row?.with_x402_offering ?? 0),
-    sampleTaskIds: row?.sample ?? [],
+  return Number(row?.remaining ?? 0);
+}
+
+/**
+ * Reconcile orphaned rows in batches until none remain or the time budget is
+ * spent. Never throws: a failed batch stops the run with `outcome: 'error'`,
+ * keeping everything earlier batches committed.
+ */
+export async function reconcileOrphanedTasks(
+  sql: Sql,
+  opts: ReconcileOptions = {},
+): Promise<OrphanReconciliation> {
+  const batchSize = opts.batchSize ?? RECONCILE_BATCH_SIZE;
+  const budgetMs = opts.budgetMs ?? RECONCILE_BUDGET_MS;
+  const now = opts.now ?? Date.now;
+  const deadline = now() + budgetMs;
+  const result: OrphanReconciliation = {
+    reconciled: 0,
+    byState: { submitted: 0, working: 0, 'auth-required': 0 },
+    withX402Offering: 0,
+    sampleTaskIds: [],
+    batches: 0,
+    remaining: null,
+    outcome: 'drained',
   };
+  for (;;) {
+    const left = deadline - now();
+    if (left <= 0) {
+      result.outcome = 'budget';
+      break;
+    }
+    let rows;
+    try {
+      rows = await reconcileOrphanedTaskBatch(sql, batchSize, Math.ceil(left));
+    } catch (err) {
+      // 57014 is query_canceled: the per-batch cap fired, i.e. the budget ran
+      // out mid-batch. That batch rolled back; earlier ones are committed.
+      const code = (err as { code?: unknown }).code;
+      if (code === '57014' && deadline - now() <= 0) result.outcome = 'budget';
+      else {
+        result.outcome = 'error';
+        result.error = truncate(String(err), 500);
+      }
+      break;
+    }
+    result.batches++;
+    for (const row of rows) {
+      result.reconciled++;
+      const state = row.previous_state as keyof OrphanReconciliation['byState'];
+      if (state in result.byState) result.byState[state]++;
+      if (row.has_offering) result.withX402Offering++;
+      if (result.sampleTaskIds.length < SAMPLE_SIZE) result.sampleTaskIds.push(row.task_id);
+    }
+    // SKIP LOCKED applies before LIMIT, so a short batch means no unlocked
+    // candidate is left.
+    if (rows.length < batchSize) break;
+  }
+  try {
+    result.remaining = await countOrphanedTasks(sql);
+  } catch {
+    result.remaining = null;
+  }
+  return result;
 }
 
 /**
  * Startup hook. Must complete before this process can dispatch anything (it
  * runs before the HTTP listener and WebSocket server exist), otherwise it would
- * fail tasks this process itself owns.
+ * fail tasks this process itself owns. It never runs again once serving starts:
+ * from then on every executing row may be live.
  *
- * A failure is logged and startup continues. The statement is atomic, so a
- * failed run changed nothing and puts no live task at risk; refusing to start
- * would turn a cosmetic leftover (stuck rows) into a full outage. It is NOT
- * retried later in the process lifetime: once the server is serving, every
- * executing row may be live, and failing them would be exactly the bug this
- * ordering avoids.
+ * A failure is logged and startup continues. Each batch is atomic, so a failed
+ * run changed nothing beyond the batches that already committed, and puts no
+ * live task at risk; refusing to start would turn a cosmetic leftover (stuck
+ * rows) into a full outage.
  */
 export async function reconcileOrphanedTasksAtStartup(
   sql: Sql,
   env: NodeJS.ProcessEnv = process.env,
+  opts: ReconcileOptions = {},
 ): Promise<OrphanReconciliation | undefined> {
   if (!parseReconcileOrphanedTasks(env.BRIDGE_RECONCILE_ORPHANED_TASKS)) {
     logEvent('orphaned_tasks_reconcile_disabled', {});
     return undefined;
   }
   const startedAt = Date.now();
-  try {
-    const result = await reconcileOrphanedTasks(sql);
-    logEvent('orphaned_tasks_reconciled', {
-      reconciled: result.reconciled,
-      byState: result.byState,
-      withX402Offering: result.withX402Offering,
-      sampleTaskIds: result.sampleTaskIds,
-      reason: BRIDGE_RESTARTED_ERROR.code,
-      durationMs: Date.now() - startedAt,
-    });
-    return result;
-  } catch (err) {
-    logEvent('orphaned_tasks_reconcile_failed', {
-      durationMs: Date.now() - startedAt,
-      error: String(err).slice(0, 500),
-    });
-    return undefined;
-  }
+  const result = await reconcileOrphanedTasks(sql, opts);
+  logEvent('orphaned_tasks_reconciled', {
+    reconciled: result.reconciled,
+    byState: result.byState,
+    withX402Offering: result.withX402Offering,
+    sampleTaskIds: result.sampleTaskIds,
+    remaining: result.remaining,
+    batches: result.batches,
+    outcome: result.outcome,
+    ...(result.error !== undefined ? { error: result.error } : {}),
+    reason: BRIDGE_RESTARTED_ERROR.code,
+    durationMs: Date.now() - startedAt,
+  });
+  return result;
 }

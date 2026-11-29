@@ -1656,6 +1656,20 @@ test('a replayed frame for an unknown execution gets one task.cancel, only for t
       ['agent-2', 'legacy-1', 'not_owner'],
       ['agent-2', 'missing-1', 'task_not_found'],
     ]);
+
+    // Dedupe is per (taskId, executionId): a first frame naming a missing task
+    // must not suppress the cancel for the same executionId on an owned task.
+    owner.ws.send(encodeFrame({ type: 'task.status', taskId: 'missing-2', executionId: 'exec-shared', seq: 0,
+      status: { state: 'working', timestamp: now() } }));
+    await wsSleep(50);
+    owner.ws.send(encodeFrame({ type: 'task.status', taskId: 'orphan-1', executionId: 'exec-shared', seq: 0,
+      status: { state: 'working', timestamp: now() } }));
+    owner.ws.send(encodeFrame({ type: 'task.status', taskId: 'orphan-1', executionId: 'exec-shared', seq: 1,
+      status: { state: 'working', timestamp: now() } }));
+    await wsSleep(100);
+    assert.deepEqual(cancels(owner.received).slice(1), [
+      { type: 'task.cancel', trigger: 'unknown_execution', taskId: 'orphan-1', executionId: 'exec-shared' },
+    ]);
   } finally {
     owner.ws.close();
     foreign.ws.close();

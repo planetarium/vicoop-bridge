@@ -679,26 +679,39 @@ function handleConnection(ws: WebSocket, _req: IncomingMessage, opts: ServerWsOp
   // unanswered, the client keeps the frames unacknowledged and keeps its backend
   // running until its pending-age limit expires, then drops the socket. Answer
   // with an execution-scoped `task.cancel` instead, which the client treats as
-  // the fail-closed signal: it aborts that run and releases its retained
-  // frames. A cancel naming the old executionId cannot touch a newer run that
-  // reuses the taskId; the client only honors it for the matching execution.
+  // the fail-closed signal. A cancel naming the old executionId cannot touch a
+  // newer run that reuses the taskId; the client only honors it for the
+  // matching execution.
+  //
+  // Limit: the client honors an execution-scoped cancel only while that run is
+  // still in its `inflight` map — it then aborts the backend and releases the
+  // run's retained frames, so there is no 60 s expiry. For a run whose backend
+  // already finished (its terminal is retained but unacknowledged) the cancel
+  // is a no-op: those frames still expire after the client's 60 s pending-age
+  // limit, and the client drops the socket once. Closing that needs a client
+  // change (release retained frames on a cancel with no matching run).
   //
   // `taskId`/`executionId` are client-supplied, so the cancel is sent only when
   // the stored task is owned by this connection's agent. The lookup is a primary
   // key read of `owner_agent` alone (never `task_json`). Replays arrive in
-  // bursts, so each execution is looked up and answered at most once per
-  // connection, and the per-connection set is capped so a client inventing
-  // executionIds cannot turn frames into unbounded queries.
+  // bursts, so each (taskId, executionId) pair is looked up and answered at
+  // most once per connection. The key is the pair, not the executionId alone,
+  // so a first frame naming a foreign or missing task id cannot suppress a
+  // later cancel for the same executionId on an owned task. The per-connection
+  // set is capped so a client inventing ids cannot turn frames into unbounded
+  // queries.
   const unknownExecutions = new Set<string>();
   const cancelUnknownExecution = (frame: TaskUpFrame): void => {
     const executionId = frame.executionId;
     if (agentId === null || executionId === undefined || frame.seq === undefined) return;
-    if (unknownExecutions.has(executionId) || unknownExecutions.size >= MAX_UNKNOWN_EXECUTIONS_PER_CONNECTION) return;
+    // No real task id comes near this; refuse to query on (or remember) an absurd one.
+    if (frame.taskId.length > MAX_LOOKUP_TASK_ID_LENGTH) return;
+    // JSON keeps the pair injective whatever characters either id contains.
+    const key = JSON.stringify([frame.taskId, executionId]);
+    if (unknownExecutions.has(key) || unknownExecutions.size >= MAX_UNKNOWN_EXECUTIONS_PER_CONNECTION) return;
     const conn = opts.registry.getAgent(agentId);
     if (conn?.ws !== ws || !conn.protocolCapabilities?.includes(TASK_REPLAY_CAPABILITY)) return;
-    // No real task id comes near this; refuse to query on an absurd one.
-    if (frame.taskId.length > MAX_LOOKUP_TASK_ID_LENGTH) return;
-    unknownExecutions.add(executionId);
+    unknownExecutions.add(key);
     const owner = agentId;
     const { taskId } = frame;
     const fields = {

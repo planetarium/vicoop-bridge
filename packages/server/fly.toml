@@ -63,7 +63,11 @@ primary_region = "nrt"
   # `submitted` / `working` / `auth-required` when the previous process died can
   # never finish. On boot, before serving, the server marks those rows terminal
   # `failed` with reason `bridge_restarted` so `tasks/get` returns a terminal
-  # state instead of `working` forever (`input-required` rows are left alone).
+  # state instead of `working` forever (`input-required` rows, and
+  # `auth-required` rows not held by a tool approval, are left alone). It runs
+  # in batches for at most 10 s per boot (RECONCILE_BUDGET_MS, no override); a
+  # larger backlog is drained across restarts and `orphaned_tasks_reconciled`
+  # logs how many rows remain.
   # On by default; set BRIDGE_RECONCILE_ORPHANED_TASKS to "0"/"false" to
   # disable. It is only correct because this app runs ONE process (see
   # `max_machines_running = 1` below and the deploy strategy, which must stop

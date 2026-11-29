@@ -4,16 +4,19 @@ import { test } from 'node:test';
 import postgres from 'postgres';
 import type { WebSocket } from 'ws';
 import { TaskState, type Task } from '@a2x/sdk';
-import { SIWE_BEARER_AUTH_EXTENSION_URI, type DownFrame } from '@vicoop-bridge/protocol';
+import { APPROVAL_EXTENSION_URI, SIWE_BEARER_AUTH_EXTENSION_URI, type DownFrame } from '@vicoop-bridge/protocol';
 import { createHttpApp } from './http.js';
 import { ensureSchema } from './db.js';
 import { Registry } from './registry.js';
 import { PostgresTaskStore } from './postgres-task-store.js';
 import { issueSessionToken } from './auth/caller-token.js';
 import { EXECUTION_MARKER_KEY } from './execution-marker.js';
+import { approvalStatus } from './tool-approvals.js';
+import { partToA2X } from './parts.js';
 import {
   BRIDGE_RESTARTED_ERROR,
   parseReconcileOrphanedTasks,
+  reconcileOrphanedTasks,
   reconcileOrphanedTasksAtStartup,
 } from './orphaned-tasks.js';
 
@@ -138,11 +141,52 @@ test('a task left executing by a previous process is terminal after restart, wit
     return task.id;
   };
   const submittedId = await seed(undefined);
-  const authRequiredId = await seed(TaskState.AUTH_REQUIRED);
+  // `auth-required` with no tool-approval status: continuable, never failed.
+  const plainAuthRequiredId = await seed(TaskState.AUTH_REQUIRED);
   const inputRequiredId = await seed(TaskState.INPUT_REQUIRED);
   const completedId = await seed(TaskState.COMPLETED);
   const failedId = await seed(TaskState.FAILED);
-  const untouched = await Promise.all([inputRequiredId, completedId, failedId].map(async id => [id, await row(id)] as const));
+
+  // An execution parked on an in-memory tool approval, driven the way ws.ts
+  // drives an `approval.request` frame, so the row is what the executor and
+  // store actually persist for it.
+  const approvalTask = await before.send('needs a tool approval');
+  await waitFor(() => !!before.registry.getBinding(approvalTask.id), 'approval dispatch');
+  const approvalBinding = before.registry.getBinding(approvalTask.id)!;
+  const approval = before.registry.approvals.request(approvalBinding, {
+    requestId: randomUUID(), toolName: 'Bash', input: { command: 'ls' },
+    expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+  });
+  const held = approvalStatus(approval);
+  approvalBinding.sink.pushStatus({ taskId: approvalTask.id, contextId: approvalTask.contextId!, final: false,
+    status: { ...held, message: { ...held.message, parts: held.message.parts.map(partToA2X),
+      taskId: approvalTask.id, contextId: approvalTask.contextId! } } as never });
+  await waitFor(async () => (await row(approvalTask.id)).state === 'auth-required', 'approval to persist');
+  // Evidence for the discriminator: the approval entry survives
+  // stripSensitiveMetadata and matches the dispatch marker.
+  const heldRow = (await row(approvalTask.id)).task_json as unknown as {
+    status: { message: { metadata: Record<string, { requestId: string; executionId: string }> } };
+    metadata: Record<string, { executionId: string }>;
+  };
+  assert.equal(heldRow.status.message.metadata[APPROVAL_EXTENSION_URI]?.requestId, approval.requestId);
+  assert.equal(heldRow.status.message.metadata[APPROVAL_EXTENSION_URI]?.executionId,
+    heldRow.metadata[EXECUTION_MARKER_KEY]?.executionId);
+
+  // A resting `auth-required`: a client ending its stream with a non-terminal
+  // `task.complete` (ws.ts pushes it final, finishes the sink and unbinds).
+  const restingTask = await before.send('stop and ask for auth');
+  await waitFor(() => !!before.registry.getBinding(restingTask.id), 'resting dispatch');
+  const restingBinding = before.registry.getBinding(restingTask.id)!;
+  restingBinding.sink.pushStatus({ taskId: restingTask.id, contextId: restingTask.contextId!, final: true,
+    status: { state: TaskState.AUTH_REQUIRED, timestamp: new Date().toISOString(),
+      message: { messageId: randomUUID(), role: 'agent', parts: [{ text: 'sign in first' }],
+        taskId: restingTask.id, contextId: restingTask.contextId! } } });
+  restingBinding.sink.finish();
+  await waitFor(() => !before.registry.getBinding(restingTask.id), 'resting stream to end');
+  await waitFor(async () => (await row(restingTask.id)).state === 'auth-required', 'resting state to persist');
+
+  const untouched = await Promise.all([inputRequiredId, completedId, failedId, plainAuthRequiredId, restingTask.id]
+    .map(async id => [id, await row(id)] as const));
 
   // --- Restart: the new process reconciles before it serves anything.
   await t.test('reconciliation fails orphaned rows and logs a bounded summary', async (t) => {
@@ -151,6 +195,8 @@ test('a task left executing by a previous process is terminal after restart, wit
     assert.ok(result);
     // The DB is shared with other suites; assert on this test's rows only.
     assert.ok(result.reconciled >= 3, JSON.stringify(result));
+    assert.equal(result.outcome, 'drained');
+    assert.equal(result.remaining, 0);
     assert.ok(result.sampleTaskIds.length <= 20);
     const event = events.find(e => e.event === 'orphaned_tasks_reconciled');
     assert.ok(event, JSON.stringify(events));
@@ -194,19 +240,20 @@ test('a task left executing by a previous process is terminal after restart, wit
     assert.match(stored.dispatch_id ?? '', /^bridge_restarted:/);
   });
 
-  await t.test('submitted and auth-required rows are failed too', async () => {
-    for (const id of [submittedId, authRequiredId]) {
+  await t.test('submitted and approval-held auth-required rows are failed too', async () => {
+    for (const id of [submittedId, approvalTask.id]) {
       const stored = await row(id);
       assert.equal(stored.state, 'failed', id);
       assert.equal(stored.json_state, 'failed', id);
       assert.equal((await restarted.get(id)).status.state, TaskState.FAILED);
     }
-    const auth = await row(authRequiredId);
-    assert.deepEqual(auth.task_json.artifacts, [{ artifactId: 'kept', parts: [{ text: 'artifact' }] }]);
-    assert.equal(auth.task_json.history?.length, 2);
+    // The failed approval keeps its history, including the approval status.
+    const held = await restarted.get(approvalTask.id);
+    assert.ok(held.history?.some(message => message.messageId === approval.requestId));
+    assert.equal(held.history?.at(-1)?.messageId, `${approvalTask.id}-${BRIDGE_RESTARTED_ERROR.messageIdSuffix}`);
   });
 
-  await t.test('input-required and terminal rows are untouched', async () => {
+  await t.test('input-required, resting auth-required and terminal rows are untouched', async () => {
     for (const [id, previous] of untouched) {
       const stored = await row(id);
       assert.equal(stored.state, previous.state, id);
@@ -215,6 +262,24 @@ test('a task left executing by a previous process is terminal after restart, wit
       assert.equal(stored.updated_at.getTime(), previous.updated_at.getTime(), id);
       assert.equal(stored.dispatch_id, previous.dispatch_id, id);
     }
+  });
+
+  await t.test('a follow-up message/send continues the resting auth-required task', async () => {
+    assert.equal((await restarted.get(restingTask.id)).status.state, TaskState.AUTH_REQUIRED);
+    const body = await restarted.rpc('message/send', {
+      message: { role: 'user', messageId: randomUUID(), taskId: restingTask.id, contextId: restingTask.contextId,
+        parts: [{ kind: 'text', text: 'signed in' }] },
+      configuration: { blocking: false },
+    });
+    assert.equal(body.result?.id, restingTask.id, JSON.stringify(body));
+    await waitFor(() => !!restarted.registry.getBinding(restingTask.id), 'continuation dispatch');
+    assert.ok(restarted.frames.some(frame => frame.type === 'task.assign' && frame.taskId === restingTask.id));
+    const live = restarted.registry.getBinding(restingTask.id)!;
+    live.sink.pushStatus({ taskId: restingTask.id, contextId: restingTask.contextId!, final: true,
+      status: { state: TaskState.COMPLETED, timestamp: new Date().toISOString() } });
+    live.sink.finish();
+    await waitFor(async () => (await restarted.get(restingTask.id)).status.state === TaskState.COMPLETED,
+      'continuation to complete');
   });
 
   await t.test('a late write from the dead execution cannot overwrite the terminal', async (t) => {
@@ -255,4 +320,79 @@ test('a task left executing by a previous process is terminal after restart, wit
     assert.equal(stored.state, 'working');
     assert.deepEqual(stored.task_json, previous.task_json);
   });
+});
+
+// Seed `count` rows left `working` by a "previous process", after draining any
+// leftovers in the shared test DB so counts below are exact.
+async function seedBacklog(sql: postgres.Sql, agentId: string, count: number): Promise<string[]> {
+  await reconcileOrphanedTasks(sql as never, { budgetMs: 60_000 });
+  const store = new PostgresTaskStore(sql as never, { ownerAgent: agentId });
+  const ids: string[] = [];
+  for (let i = 0; i < count; i++) {
+    const task = await store.createTask({ contextId: randomUUID() });
+    await store.updateTask(task.id, { status: { state: TaskState.WORKING, timestamp: new Date().toISOString() } });
+    ids.push(task.id);
+  }
+  return ids;
+}
+
+test('a backlog larger than one batch is fully reconciled', { skip: !hasDb }, async () => {
+  const sql = postgres(process.env.DATABASE_URL!, { onnotice() {} });
+  const agentId = `orphaned-batch-${randomUUID()}`;
+  try {
+    await ensureSchema(sql as never);
+    const ids = await seedBacklog(sql, agentId, 5);
+    const result = await reconcileOrphanedTasks(sql as never, { batchSize: 2 });
+    assert.equal(result.outcome, 'drained');
+    assert.equal(result.reconciled, 5);
+    assert.equal(result.byState.working, 5);
+    assert.equal(result.batches, 3);
+    assert.equal(result.remaining, 0);
+    assert.deepEqual([...result.sampleTaskIds].sort(), [...ids].sort());
+    const states = await sql`SELECT DISTINCT state FROM infra.a2a_tasks WHERE owner_agent = ${agentId}`;
+    assert.deepEqual(states.map(r => r.state), ['failed']);
+  } finally {
+    await sql`DELETE FROM infra.a2a_tasks WHERE owner_agent = ${agentId}`;
+    await sql.end();
+  }
+});
+
+test('an exhausted budget stops, leaves the rest untouched and reports the remainder', { skip: !hasDb }, async (t) => {
+  const sql = postgres(process.env.DATABASE_URL!, { onnotice() {} });
+  const agentId = `orphaned-budget-${randomUUID()}`;
+  try {
+    await ensureSchema(sql as never);
+    await seedBacklog(sql, agentId, 5);
+    const before = await sql<{ task_id: string; task_json: unknown }[]>`
+      SELECT task_id, task_json FROM infra.a2a_tasks WHERE owner_agent = ${agentId}`;
+    const events = captureLogs(t);
+    // Every clock read advances 600 ms against a 1 s budget: one batch fits.
+    let calls = 0;
+    const result = await reconcileOrphanedTasksAtStartup(sql as never, {},
+      { batchSize: 2, budgetMs: 1_000, now: () => calls++ * 600 });
+    assert.ok(result);
+    assert.equal(result.outcome, 'budget');
+    assert.equal(result.reconciled, 2);
+    assert.equal(result.batches, 1);
+    assert.equal(result.remaining, 3);
+    const event = events.find(e => e.event === 'orphaned_tasks_reconciled');
+    assert.ok(event);
+    assert.equal(event.outcome, 'budget');
+    assert.equal(event.reconciled, 2);
+    assert.equal(event.remaining, 3);
+    const after = await sql<{ task_id: string; state: string; task_json: unknown }[]>`
+      SELECT task_id, state, task_json FROM infra.a2a_tasks WHERE owner_agent = ${agentId}`;
+    const rest = after.filter(r => r.state === 'working');
+    assert.equal(rest.length, 3);
+    for (const r of rest) {
+      assert.deepEqual(r.task_json, before.find(b => b.task_id === r.task_id)?.task_json);
+    }
+    // The next boot picks up where this one stopped.
+    const next = await reconcileOrphanedTasks(sql as never, { batchSize: 2 });
+    assert.equal(next.reconciled, 3);
+    assert.equal(next.remaining, 0);
+  } finally {
+    await sql`DELETE FROM infra.a2a_tasks WHERE owner_agent = ${agentId}`;
+    await sql.end();
+  }
 });
