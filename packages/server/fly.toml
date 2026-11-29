@@ -74,6 +74,41 @@ primary_region = "nrt"
   # "0" disables it and restores the previous fail-immediately behavior exactly:
   # this is the rollback lever if holds ever delay failover more than they save.
   BRIDGE_DISCONNECT_GRACE_MS = "30000"
+  # Startup reconciliation of orphaned tasks (issue #640; see
+  # src/orphaned-tasks.ts). Task bindings, grace holds, tool approvals and the
+  # inactivity watchdog all live in process memory, so a task that was
+  # `submitted` / `working` / `auth-required` when the previous process died can
+  # never finish. On boot, before serving, the server marks those rows terminal
+  # `failed` with reason `bridge_restarted` so `tasks/get` returns a terminal
+  # state instead of `working` forever (`input-required` rows, and
+  # `auth-required` rows not held by a tool approval, are left alone). It runs
+  # in batches for at most 10 s per boot by default; a larger backlog is
+  # drained across restarts and `orphaned_tasks_reconciled` logs how many rows
+  # remain.
+  # On by default; set BRIDGE_RECONCILE_ORPHANED_TASKS to "0"/"false" to
+  # disable. It is only correct because this app runs ONE process (see
+  # `max_machines_running = 1` below and the deploy strategy, which must stop
+  # the old machine before the new one serves): when multi-instance routing
+  # lands (#363 / #399) an executing row may belong to a live sibling, and this
+  # must be revisited before then. Deliberately not set here.
+  #
+  # BRIDGE_RECONCILE_BUDGET_MS bounds the total time one boot spends on that
+  # reconciliation (default 10000). The server does not listen until it ends,
+  # so raising it lengthens every boot that has work to do (the health check
+  # grace below is 10s). Sizing: in production the heaviest row (18 MB stored)
+  # took 7.3s, i.e. about 0.4s per stored MB; 82 stuck rows took 29.7s in
+  # total. Raise it when `orphaned_tasks_reconciled` shows `outcome: "budget"`
+  # with `lastCutOffSize: 1` and `reconciled: 0` — the newest orphan alone does
+  # not fit, and every boot would stall on it. The same three values appear
+  # when VICOOP_DB_STATEMENT_TIMEOUT_MS is set tighter than that row needs: the
+  # budget never loosens an operator's statement timeout, so raising it does
+  # nothing there and the statement timeout is what has to change.
+  # Accepted range 1000..120000 ms; larger finite values are clamped, and
+  # blank, non-numeric, zero, negative, sub-second or non-finite values (a
+  # numeral too large to represent, e.g. "1e999") fall back to the default
+  # (never "off" — use
+  # BRIDGE_RECONCILE_ORPHANED_TASKS for that). The log reports the effective
+  # `budgetMs` and `budgetSource`. Deliberately not set here.
 
 [http_service]
   internal_port = 8787

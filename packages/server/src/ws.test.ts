@@ -1559,3 +1559,120 @@ test('outbound signing uses the live token registration without a Task and stops
     await closeServer(server);
   }
 });
+
+// Issue #640: after a server restart the client replays frames for executions
+// this process never bound. Answer each such execution once with an
+// execution-scoped cancel — but only for the agent that owns the stored task.
+test('a replayed frame for an unknown execution gets one task.cancel, only for the owning agent', async (t) => {
+  const events: Record<string, unknown>[] = [];
+  t.mock.method(console, 'log', (line: unknown) => {
+    try {
+      const parsed = JSON.parse(String(line)) as Record<string, unknown>;
+      if (typeof parsed.event === 'string') events.push(parsed);
+    } catch { /* not a structured event */ }
+  });
+  const agents: Record<string, unknown> = {
+    [hashToken('token-1')]: { id: 'agent-1', client_id: 'client-1', owner_principal: 'eth:0x1', owner_email: null, allowed_callers: [] },
+    [hashToken('token-2')]: { id: 'agent-2', client_id: 'client-2', owner_principal: 'eth:0x2', owner_email: null, allowed_callers: [] },
+  };
+  const owners: Record<string, string | null> = { 'orphan-1': 'agent-1', 'legacy-1': null };
+  const ownerLookups: string[] = [];
+  const sql = (async (strings: TemplateStringsArray, value: string) => {
+    if (strings.join('?').includes('infra.a2a_tasks')) {
+      ownerLookups.push(value);
+      return value in owners ? [{ owner_agent: owners[value] }] : [];
+    }
+    const row = agents[value];
+    return row ? [row] : [];
+  }) as unknown as Sql;
+
+  const server = createServer();
+  const registry = new Registry();
+  attachWsServer(server, { db: sql, registry });
+  const port = await listen(server);
+  const connect = async (agentId: string, token: string) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/connect`);
+    const received: ReturnType<typeof parseDownFrame>[] = [];
+    ws.on('message', (raw) => received.push(parseDownFrame(raw.toString())));
+    await once(ws, 'open');
+    ws.send(helloFrameFor(agentId, token));
+    await waitForAgent(registry, agentId);
+    await wsSleep(20); // let hello.ack land
+    return { ws, received };
+  };
+  const owner = await connect('agent-1', 'token-1');
+  const foreign = await connect('agent-2', 'token-2');
+  const cancels = (received: ReturnType<typeof parseDownFrame>[]) =>
+    received.filter((frame) => frame.type === 'task.cancel');
+  const unknownEvents = () => events.filter((e) => e.event === 'unknown_execution_frame');
+  const now = () => new Date().toISOString();
+
+  try {
+    // A replay burst: progress, output and the terminal of one dead execution.
+    owner.ws.send(encodeFrame({ type: 'task.status', taskId: 'orphan-1', executionId: 'exec-dead', seq: 0,
+      status: { state: 'working', timestamp: now() } }));
+    owner.ws.send(encodeFrame({ type: 'task.artifact', taskId: 'orphan-1', executionId: 'exec-dead', seq: 1,
+      artifact: { artifactId: 'a', parts: [{ kind: 'text', text: 'x' }] } }));
+    owner.ws.send(encodeFrame({ type: 'task.complete', taskId: 'orphan-1', executionId: 'exec-dead', seq: 2,
+      status: { state: 'completed', timestamp: now() } }));
+    await wsSleep(100);
+    assert.deepEqual(cancels(owner.received), [
+      { type: 'task.cancel', trigger: 'unknown_execution', taskId: 'orphan-1', executionId: 'exec-dead' },
+    ]);
+    assert.deepEqual(ownerLookups, ['orphan-1'], 'one lookup per execution, not per frame');
+    assert.deepEqual(unknownEvents().map((e) => [e.outcome, e.taskId, e.executionId, e.kind]), [
+      ['cancel_sent', 'orphan-1', 'exec-dead', 'task.status'],
+    ]);
+    // The existing terminal-drop diagnostic is unchanged.
+    assert.ok(events.some((e) => e.event === 'dropped_terminal_frame' && e.taskId === 'orphan-1'));
+
+    // A live binding keeps the normal path, and a stale generation of a live
+    // task keeps the execution_id_mismatch path. Neither gets a cancel.
+    const live = makeSink();
+    registry.bindTask({ agentId: 'agent-1', taskId: 'live-1', contextId: 'ctx', sink: live,
+      executionId: 'exec-live', nextClientSeq: 0 });
+    owner.ws.send(encodeFrame({ type: 'task.status', taskId: 'live-1', executionId: 'exec-live', seq: 0,
+      status: { state: 'working', timestamp: now() } }));
+    owner.ws.send(encodeFrame({ type: 'task.status', taskId: 'live-1', executionId: 'exec-stale', seq: 0,
+      status: { state: 'working', timestamp: now() } }));
+    await wsSleep(100);
+    assert.equal(live.statuses.length, 1);
+    assert.ok(owner.received.some((frame) => frame.type === 'task.ack' && frame.executionId === 'exec-live'));
+    assert.ok(events.some((e) => e.event === 'execution_id_mismatch' && e.executionId === 'exec-stale'));
+    assert.equal(cancels(owner.received).length, 1);
+
+    // Another agent naming the owner's task (or a task nobody owns) gets nothing.
+    foreign.ws.send(encodeFrame({ type: 'task.status', taskId: 'orphan-1', executionId: 'exec-foreign', seq: 0,
+      status: { state: 'working', timestamp: now() } }));
+    foreign.ws.send(encodeFrame({ type: 'task.status', taskId: 'legacy-1', executionId: 'exec-legacy', seq: 0,
+      status: { state: 'working', timestamp: now() } }));
+    foreign.ws.send(encodeFrame({ type: 'task.status', taskId: 'missing-1', executionId: 'exec-missing', seq: 0,
+      status: { state: 'working', timestamp: now() } }));
+    await wsSleep(100);
+    assert.deepEqual(cancels(foreign.received), []);
+    assert.deepEqual(cancels(owner.received).length, 1);
+    assert.deepEqual(unknownEvents().slice(1).map((e) => [e.agentId, e.taskId, e.outcome]), [
+      ['agent-2', 'orphan-1', 'not_owner'],
+      ['agent-2', 'legacy-1', 'not_owner'],
+      ['agent-2', 'missing-1', 'task_not_found'],
+    ]);
+
+    // Dedupe is per (taskId, executionId): a first frame naming a missing task
+    // must not suppress the cancel for the same executionId on an owned task.
+    owner.ws.send(encodeFrame({ type: 'task.status', taskId: 'missing-2', executionId: 'exec-shared', seq: 0,
+      status: { state: 'working', timestamp: now() } }));
+    await wsSleep(50);
+    owner.ws.send(encodeFrame({ type: 'task.status', taskId: 'orphan-1', executionId: 'exec-shared', seq: 0,
+      status: { state: 'working', timestamp: now() } }));
+    owner.ws.send(encodeFrame({ type: 'task.status', taskId: 'orphan-1', executionId: 'exec-shared', seq: 1,
+      status: { state: 'working', timestamp: now() } }));
+    await wsSleep(100);
+    assert.deepEqual(cancels(owner.received).slice(1), [
+      { type: 'task.cancel', trigger: 'unknown_execution', taskId: 'orphan-1', executionId: 'exec-shared' },
+    ]);
+  } finally {
+    owner.ws.close();
+    foreign.ws.close();
+    await closeServer(server);
+  }
+});

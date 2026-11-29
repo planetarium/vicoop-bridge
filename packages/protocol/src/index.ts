@@ -625,6 +625,10 @@ export const TaskAssignFrame = z.object({
 const TaskCancelTrigger = z.enum([
   'explicit_request', 'approval_deadline', 'payment_refused', 'invalid_approval',
   'invalid_proposal', 'invalid_frame',
+  // The bridge has no live binding or terminal receipt for the frame's
+  // execution (for example after a server restart), so nothing it sends can
+  // ever be accepted. Older clients parse it as no trigger and still cancel.
+  'unknown_execution',
 ]);
 export const TaskCancelFrame = z.object({
   // Unknown future trigger labels must never prevent cancellation.
