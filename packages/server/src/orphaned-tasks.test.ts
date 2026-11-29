@@ -16,6 +16,9 @@ import { partToA2X } from './parts.js';
 import {
   BRIDGE_RESTARTED_ERROR,
   parseReconcileOrphanedTasks,
+  resolveReconcileBudgetMs,
+  MAX_RECONCILE_BUDGET_MS,
+  RECONCILE_BUDGET_MS,
   reconcileOrphanedTasks,
   reconcileOrphanedTasksAtStartup,
   reconcileWith,
@@ -560,4 +563,77 @@ test('a heavy probe shrinks batches but never stops while lighter rows fit', asy
   assert.equal(result.outcome, 'drained');
   assert.equal(result.reconciled, 21);
   assert.equal(result.cutOffBatches, 0);
+});
+
+test('resolveReconcileBudgetMs falls back, clamps and reports its source', () => {
+  assert.deepEqual(resolveReconcileBudgetMs(undefined), { ms: RECONCILE_BUDGET_MS, source: 'default' });
+  assert.deepEqual(resolveReconcileBudgetMs(''), { ms: RECONCILE_BUDGET_MS, source: 'default' });
+  assert.deepEqual(resolveReconcileBudgetMs('   '), { ms: RECONCILE_BUDGET_MS, source: 'default' });
+  assert.deepEqual(resolveReconcileBudgetMs('30000'), { ms: 30_000, source: 'env' });
+  assert.deepEqual(resolveReconcileBudgetMs(' 30000 '), { ms: 30_000, source: 'env' });
+  assert.deepEqual(resolveReconcileBudgetMs('1500.9'), { ms: 1_500, source: 'env' });
+  assert.deepEqual(resolveReconcileBudgetMs('1000'), { ms: 1_000, source: 'env' });
+  // 0 is neither "off" (that is BRIDGE_RECONCILE_ORPHANED_TASKS) nor "unlimited".
+  for (const raw of ['0', '-1', '-30000', '999', 'abc', '10s', 'NaN', 'Infinity', '-Infinity']) {
+    assert.deepEqual(resolveReconcileBudgetMs(raw), { ms: RECONCILE_BUDGET_MS, source: 'invalid' }, raw);
+  }
+  assert.deepEqual(resolveReconcileBudgetMs('120001'), { ms: MAX_RECONCILE_BUDGET_MS, source: 'clamped' });
+  assert.deepEqual(resolveReconcileBudgetMs('1e12'), { ms: MAX_RECONCILE_BUDGET_MS, source: 'clamped' });
+  assert.deepEqual(resolveReconcileBudgetMs(String(MAX_RECONCILE_BUDGET_MS)), { ms: MAX_RECONCILE_BUDGET_MS, source: 'env' });
+});
+
+test('the startup wrapper takes its budget from BRIDGE_RECONCILE_BUDGET_MS and logs it', { skip: !hasDb }, async (t) => {
+  const sql = postgres(process.env.DATABASE_URL!, { onnotice() {} });
+  const agentId = `orphaned-env-budget-${randomUUID()}`;
+  try {
+    await ensureSchema(sql as never);
+    await t.test('a valid value is used', async (t) => {
+      await seedBacklog(sql, agentId, 5);
+      const events = captureLogs(t);
+      // Every clock read advances 1 s. With 2.5 s, only the probe fits; the
+      // default 10 s would have drained all five rows.
+      let calls = 0;
+      const result = await reconcileOrphanedTasksAtStartup(sql as never,
+        { BRIDGE_RECONCILE_BUDGET_MS: '2500' }, { now: () => calls++ * 1_000 });
+      assert.equal(result?.reconciled, 1);
+      assert.equal(result?.outcome, 'budget');
+      const event = events.find(e => e.event === 'orphaned_tasks_reconciled');
+      assert.equal(event?.budgetMs, 2_500);
+      assert.equal(event?.budgetSource, 'env');
+      assert.equal(event?.budgetRequested, undefined);
+    });
+    await t.test('an invalid value falls back to the default, neither off nor unbounded', async (t) => {
+      await seedBacklog(sql, agentId, 5);
+      const events = captureLogs(t);
+      let calls = 0;
+      const result = await reconcileOrphanedTasksAtStartup(sql as never,
+        { BRIDGE_RECONCILE_BUDGET_MS: 'abc' }, { now: () => calls++ * 1_000 });
+      assert.equal(result?.outcome, 'drained');
+      const event = events.find(e => e.event === 'orphaned_tasks_reconciled');
+      assert.equal(event?.budgetMs, RECONCILE_BUDGET_MS);
+      assert.equal(event?.budgetSource, 'invalid');
+      assert.equal(event?.budgetRequested, 'abc');
+    });
+    await t.test('zero falls back to the default too', async (t) => {
+      await seedBacklog(sql, agentId, 1);
+      const events = captureLogs(t);
+      const result = await reconcileOrphanedTasksAtStartup(sql as never, { BRIDGE_RECONCILE_BUDGET_MS: '0' });
+      assert.equal(result?.outcome, 'drained');
+      const event = events.find(e => e.event === 'orphaned_tasks_reconciled');
+      assert.equal(event?.budgetMs, RECONCILE_BUDGET_MS);
+      assert.equal(event?.budgetSource, 'invalid');
+    });
+    await t.test('an oversized value is clamped and reported', async (t) => {
+      await seedBacklog(sql, agentId, 1);
+      const events = captureLogs(t);
+      await reconcileOrphanedTasksAtStartup(sql as never, { BRIDGE_RECONCILE_BUDGET_MS: '999999999' });
+      const event = events.find(e => e.event === 'orphaned_tasks_reconciled');
+      assert.equal(event?.budgetMs, MAX_RECONCILE_BUDGET_MS);
+      assert.equal(event?.budgetSource, 'clamped');
+      assert.equal(event?.budgetRequested, '999999999');
+    });
+  } finally {
+    await sql`DELETE FROM infra.a2a_tasks WHERE owner_agent = ${agentId}`;
+    await sql.end();
+  }
 });

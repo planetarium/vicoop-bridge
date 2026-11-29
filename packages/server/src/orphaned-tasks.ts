@@ -103,8 +103,43 @@ const MIN_MULTI_ROW_CAP_MS = 500;
 // handful of rows in milliseconds; the budget only bites on a historical
 // backlog (first deploy), which then shrinks across restarts — the log reports
 // what remains. Each batch's statement_timeout is capped to what is left of the
-// budget, so a batch cannot overrun it.
+// budget, so a batch cannot overrun it. Overridable at boot with
+// BRIDGE_RECONCILE_BUDGET_MS (see resolveReconcileBudgetMs).
 export const RECONCILE_BUDGET_MS = 10_000;
+
+// Bounds for BRIDGE_RECONCILE_BUDGET_MS.
+// - Floor: a value below one second is rejected rather than honored. `0` is
+//   NOT "off" (BRIDGE_RECONCILE_ORPHANED_TASKS is the off switch) and must
+//   never mean "unlimited" either; a sub-second budget is almost certainly a
+//   unit mistake (seconds typed as ms) and would stall on any heavy row.
+// - Ceiling: two minutes. The server listens on nothing until reconciliation
+//   ends, so this caps how long a misconfigured boot can stay dark, while still
+//   covering a single ~300 MB row at the measured ~0.4 s per stored MB. It is
+//   also far inside setTimeout's and statement_timeout's integer ranges.
+export const MIN_RECONCILE_BUDGET_MS = 1_000;
+export const MAX_RECONCILE_BUDGET_MS = 120_000;
+
+/**
+ * Parse BRIDGE_RECONCILE_BUDGET_MS. Pure, and returns where the value came
+ * from so the reconcile log can say so (same shape as resolveDisconnectGraceMs
+ * in registry.ts):
+ * - unset / blank → the default (`default`);
+ * - not a finite number, or below MIN_RECONCILE_BUDGET_MS (including 0 and
+ *   negatives) → the default (`invalid`), never disabled and never unbounded;
+ * - above MAX_RECONCILE_BUDGET_MS → the ceiling (`clamped`);
+ * - otherwise the value, floored to whole ms (`env`).
+ */
+export function resolveReconcileBudgetMs(raw: string | undefined): {
+  ms: number;
+  source: 'default' | 'env' | 'clamped' | 'invalid';
+} {
+  const trimmed = raw?.trim();
+  if (trimmed === undefined || trimmed === '') return { ms: RECONCILE_BUDGET_MS, source: 'default' };
+  const n = Number(trimmed);
+  if (!Number.isFinite(n) || n < MIN_RECONCILE_BUDGET_MS) return { ms: RECONCILE_BUDGET_MS, source: 'invalid' };
+  if (n > MAX_RECONCILE_BUDGET_MS) return { ms: MAX_RECONCILE_BUDGET_MS, source: 'clamped' };
+  return { ms: Math.floor(n), source: 'env' };
+}
 
 /**
  * Parse BRIDGE_RECONCILE_ORPHANED_TASKS. On unless explicitly switched off:
@@ -138,8 +173,8 @@ export interface OrphanReconciliation {
   // Batches rolled back by their statement_timeout cap (their rows stay for a
   // later run), and the size of the last one. `lastCutOffSize: 1` with
   // `reconciled: 0` means the newest orphan alone cannot be rewritten within
-  // the budget: every boot will retry it first and stall behind it, so it needs
-  // a larger budget or a manual fix.
+  // the budget: every boot will retry it first and stall behind it. Raise
+  // BRIDGE_RECONCILE_BUDGET_MS (no code deploy needed) above that row's cost.
   cutOffBatches: number;
   lastCutOffSize: number | null;
 }
@@ -429,9 +464,18 @@ export async function reconcileOrphanedTasksAtStartup(
     logEvent('orphaned_tasks_reconcile_disabled', {});
     return undefined;
   }
+  // An explicit opts.budgetMs (tests) wins over the environment.
+  const budget = opts.budgetMs !== undefined
+    ? { ms: opts.budgetMs, source: 'option' as const }
+    : resolveReconcileBudgetMs(env.BRIDGE_RECONCILE_BUDGET_MS);
   const startedAt = Date.now();
-  const result = await reconcileOrphanedTasks(sql, opts);
+  const result = await reconcileOrphanedTasks(sql, { ...opts, budgetMs: budget.ms });
   logEvent('orphaned_tasks_reconciled', {
+    budgetMs: budget.ms,
+    budgetSource: budget.source,
+    ...(budget.source === 'invalid' || budget.source === 'clamped'
+      ? { budgetRequested: truncate(String(env.BRIDGE_RECONCILE_BUDGET_MS), 64) }
+      : {}),
     reconciled: result.reconciled,
     byState: result.byState,
     withX402Offering: result.withX402Offering,
