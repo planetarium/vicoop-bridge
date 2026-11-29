@@ -116,9 +116,14 @@ export interface OrphanReconciliation {
   batches: number;
   // Rows still matching after the run; null when even counting them failed.
   remaining: number | null;
-  // `drained`: nothing left; `budget`: stopped on the time budget; `error`: a
-  // batch failed (earlier batches stay committed).
-  outcome: 'drained' | 'budget' | 'error';
+  // Derived so it never contradicts `remaining`:
+  // - `drained`: no batch failed and `remaining` is 0.
+  // - `locked`: the batches ran out of claimable rows (a short batch) but rows
+  //   still match — held FOR UPDATE by another session, so SKIP LOCKED passed
+  //   over them — or the remainder could not be counted.
+  // - `budget`: stopped on the time budget with rows left.
+  // - `error`: a batch failed (earlier batches stay committed).
+  outcome: 'drained' | 'locked' | 'budget' | 'error';
   error?: string;
 }
 
@@ -190,6 +195,13 @@ async function reconcileOrphanedTaskBatch(sql: Sql, batchSize: number, timeoutMs
           ) AS message
         FROM infra.a2a_tasks
         WHERE ${ORPHANED(tx as unknown as Sql)}
+        -- Most recently active first: the rows orphaned by THIS restart are the
+        -- ones a caller is polling right now. Without an order, a historical
+        -- backlog larger than one boot's budget could starve them for several
+        -- restarts. task_id makes the order total. ORDER BY / LIMIT / FOR
+        -- UPDATE SKIP LOCKED is the standard queue-claim form: locked rows are
+        -- skipped before the limit applies.
+        ORDER BY updated_at DESC, task_id DESC
         LIMIT ${batchSize}
         FOR UPDATE SKIP LOCKED
       ),
@@ -256,27 +268,50 @@ export async function reconcileOrphanedTasks(
     remaining: null,
     outcome: 'drained',
   };
+  // How the loop ended, before `remaining` is known.
+  let stop: 'short' | 'budget' | 'error' = 'short';
+  // Observed cost of committed batches, to size the next one.
+  let spentMs = 0;
+  let spentRows = 0;
   for (;;) {
-    const left = deadline - now();
+    const startedAt = now();
+    const left = deadline - startedAt;
     if (left <= 0) {
-      result.outcome = 'budget';
+      stop = 'budget';
       break;
+    }
+    // A batch cut off by the budget rolls back entirely, wasting its time. Once
+    // a batch has committed, shrink the next one to the rows the remaining
+    // budget is estimated to cover at the observed per-row cost, and do not
+    // start one that cannot fit even a single row. Only ever reduces work; the
+    // per-batch statement_timeout still guards an estimate that is too low
+    // (rows differ in size, and the newest-first order is not by size).
+    let size = batchSize;
+    if (spentRows > 0) {
+      const perRowMs = spentMs / spentRows;
+      if (perRowMs > left) {
+        stop = 'budget';
+        break;
+      }
+      size = Math.max(1, Math.min(batchSize, Math.floor(left / Math.max(perRowMs, 1e-3))));
     }
     let rows;
     try {
-      rows = await reconcileOrphanedTaskBatch(sql, batchSize, Math.ceil(left));
+      rows = await reconcileOrphanedTaskBatch(sql, size, Math.ceil(left));
     } catch (err) {
       // 57014 is query_canceled: the per-batch cap fired, i.e. the budget ran
       // out mid-batch. That batch rolled back; earlier ones are committed.
       const code = (err as { code?: unknown }).code;
-      if (code === '57014' && deadline - now() <= 0) result.outcome = 'budget';
+      if (code === '57014' && deadline - now() <= 0) stop = 'budget';
       else {
-        result.outcome = 'error';
+        stop = 'error';
         result.error = truncate(String(err), 500);
       }
       break;
     }
     result.batches++;
+    spentMs += now() - startedAt;
+    spentRows += rows.length;
     for (const row of rows) {
       result.reconciled++;
       const state = row.previous_state as keyof OrphanReconciliation['byState'];
@@ -285,14 +320,18 @@ export async function reconcileOrphanedTasks(
       if (result.sampleTaskIds.length < SAMPLE_SIZE) result.sampleTaskIds.push(row.task_id);
     }
     // SKIP LOCKED applies before LIMIT, so a short batch means no unlocked
-    // candidate is left.
-    if (rows.length < batchSize) break;
+    // candidate is left (locked ones may remain; see `outcome`).
+    if (rows.length < size) break;
   }
   try {
     result.remaining = await countOrphanedTasks(sql);
   } catch {
     result.remaining = null;
   }
+  result.outcome = stop === 'error' ? 'error'
+    : result.remaining === 0 ? 'drained'
+      : stop === 'budget' ? 'budget'
+        : 'locked';
   return result;
 }
 

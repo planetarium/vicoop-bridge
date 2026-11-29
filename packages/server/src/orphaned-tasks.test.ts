@@ -396,3 +396,73 @@ test('an exhausted budget stops, leaves the rest untouched and reports the remai
     await sql.end();
   }
 });
+
+// A clock that returns the given readings in order, then repeats the last one.
+function scriptedClock(readings: number[]): () => number {
+  let i = 0;
+  return () => readings[Math.min(i++, readings.length - 1)]!;
+}
+
+test('a partial run reconciles the most recently active rows first and never starts a batch it cannot finish', {
+  skip: !hasDb,
+}, async () => {
+  const sql = postgres(process.env.DATABASE_URL!, { onnotice() {} });
+  const agentId = `orphaned-order-${randomUUID()}`;
+  try {
+    await ensureSchema(sql as never);
+    const ids = await seedBacklog(sql, agentId, 10);
+    // A historical backlog, plus the one row this restart orphaned.
+    const fresh = ids[3]!;
+    await sql`UPDATE infra.a2a_tasks SET updated_at = now() - interval '30 days'
+      WHERE owner_agent = ${agentId} AND task_id <> ${fresh}`;
+    // Readings: deadline, batch 1 start/end (4 rows in 2000 ms = 500 ms/row),
+    // batch 2 start (1000 ms left -> shrunk to 2 rows) and end (2800 ms),
+    // batch 3 start (200 ms left < 467 ms/row -> not started).
+    const result = await reconcileOrphanedTasks(sql as never, {
+      batchSize: 4, budgetMs: 3_000, now: scriptedClock([0, 0, 2000, 2000, 2800]),
+    });
+    assert.equal(result.outcome, 'budget');
+    assert.equal(result.batches, 2);
+    assert.equal(result.reconciled, 6);
+    assert.equal(result.remaining, 4);
+    // Newest first, then the tie-breaker (task_id DESC) among the equally old.
+    const old = ids.filter(id => id !== fresh).sort().reverse();
+    const expected = [fresh, ...old.slice(0, 5)].sort();
+    assert.deepEqual([...result.sampleTaskIds].sort(), expected);
+    const failed = await sql<{ task_id: string }[]>`
+      SELECT task_id FROM infra.a2a_tasks WHERE owner_agent = ${agentId} AND state = 'failed'`;
+    assert.deepEqual(failed.map(r => r.task_id).sort(), expected);
+  } finally {
+    await sql`DELETE FROM infra.a2a_tasks WHERE owner_agent = ${agentId}`;
+    await sql.end();
+  }
+});
+
+test('rows held by another session are skipped and reported as locked, not drained', { skip: !hasDb }, async () => {
+  const sql = postgres(process.env.DATABASE_URL!, { onnotice() {} });
+  const holder = postgres(process.env.DATABASE_URL!, { onnotice() {} });
+  const agentId = `orphaned-locked-${randomUUID()}`;
+  try {
+    await ensureSchema(sql as never);
+    const ids = await seedBacklog(sql, agentId, 3);
+    const lockedId = ids[1]!;
+    await holder.begin(async (tx) => {
+      await tx`SELECT task_id FROM infra.a2a_tasks WHERE task_id = ${lockedId} FOR UPDATE`;
+      const result = await reconcileOrphanedTasks(sql as never, { batchSize: 2 });
+      assert.equal(result.reconciled, 2);
+      assert.equal(result.remaining, 1);
+      assert.equal(result.outcome, 'locked');
+      assert.ok(!result.sampleTaskIds.includes(lockedId));
+    });
+    const [row] = await sql`SELECT state FROM infra.a2a_tasks WHERE task_id = ${lockedId}`;
+    assert.equal(row?.state, 'working');
+    // Once the lock is gone the next run finishes the job.
+    const next = await reconcileOrphanedTasks(sql as never, { batchSize: 2 });
+    assert.equal(next.reconciled, 1);
+    assert.equal(next.outcome, 'drained');
+  } finally {
+    await sql`DELETE FROM infra.a2a_tasks WHERE owner_agent = ${agentId}`;
+    await holder.end();
+    await sql.end();
+  }
+});
