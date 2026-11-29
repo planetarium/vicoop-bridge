@@ -56,6 +56,12 @@ export function withExecutionMarker(
 // revision it last committed for this dispatch. While the two match, a write
 // (typically a status-only progress or heartbeat save) leaves the stored
 // artifacts in place instead of re-sending every Base64 payload.
+//
+// This rests on an invariant the store does not enforce: while a dispatch is
+// current and not canceled, nothing but its own writer changes the stored
+// artifacts. Today the only other writers of an agent task are the cancel
+// paths, which end in CANCELED and are fenced by the canceled-task guard. A
+// new writer that edits artifacts under a live dispatch would break it.
 export interface ExecutionWriter {
   message?: boolean;
   marked?: boolean;

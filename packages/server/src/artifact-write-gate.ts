@@ -9,6 +9,12 @@
 // Waiters are admitted strictly FIFO. A write is charged at most the whole
 // budget, so one larger than the budget still runs, alone, once everything
 // before it has drained. Writes with nothing to charge never wait.
+//
+// The budget is not a hard bound. `charge()` counts bytes without waiting, so
+// writes that use it (status writes of a legacy dispatch, tasks/cancel — any
+// write that re-sends artifacts it read from the row) can push the in-flight
+// total past the budget. Only writes that know their payload before locking
+// the row are held back.
 
 const DEFAULT_BUDGET_BYTES = 16 * 1024 * 1024;
 

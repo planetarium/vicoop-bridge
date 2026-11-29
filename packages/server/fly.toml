@@ -42,7 +42,10 @@ primary_region = "nrt"
   # a bound N concurrent file-producing tasks can exhaust this VM's V8 heap.
   # Writes beyond the budget queue FIFO before opening their transaction; a
   # single write larger than the budget still runs, alone; writes that send no
-  # artifacts never wait. Unset → 16 MiB default; "0" disables the gate.
+  # artifacts never wait. Not a hard bound: a write that rewrites artifacts
+  # already stored (status writes of a client without task-replay-v1,
+  # tasks/cancel) only learns their size under the row lock, so it is counted
+  # but never queued. Unset → 16 MiB default; "0" disables the gate.
   # VICOOP_TASKSTORE_ARTIFACT_WRITE_BUDGET_BYTES = "16777216"
   # Server-authoritative inactivity backstop (ms) for an in-flight task's SSE
   # stream: if the connected daemon sends NO frame — content, artifact, or
