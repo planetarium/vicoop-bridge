@@ -8,6 +8,7 @@ import { createHttpApp } from './http.js';
 import { attachWsServer } from './ws.js';
 import { PostgresTaskStore } from './postgres-task-store.js';
 import { logEvent } from './log.js';
+import { reconcileOrphanedTasksAtStartup } from './orphaned-tasks.js';
 import { sweepExpiredX402Offerings } from './x402/store.js';
 import { watchX402PricingChanges } from './x402/pricing-watch.js';
 import { sweepExpiredIdentityReplays } from './identity-vc/index.js';
@@ -108,6 +109,10 @@ export async function configuredPublicationAuthority(
 export async function startServer(opts: ServerOptions) {
   const outboundSigner = await configuredPublicationAuthority(opts.db, opts.publicUrl);
   await opts.db.begin(tx => migrateOperationRegistry(tx, process.env.VICOOP_OPERATIONS));
+  // Before the listener exists: nothing this process could own has been
+  // dispatched yet, so every executing row is a previous process's orphan
+  // (issue #640). Never throws; see reconcileOrphanedTasksAtStartup.
+  await reconcileOrphanedTasksAtStartup(opts.db);
   const registry = new Registry();
   const app = createHttpApp({
     registry,

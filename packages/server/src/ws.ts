@@ -76,6 +76,21 @@ async function lookupByTokenHash(sql: Sql, hash: string): Promise<ClientRow | nu
   return rows[0] ?? null;
 }
 
+// Owner of a stored task, or undefined when no row exists. Reads the indexed
+// column only; `task_json` can be many MiB and is never needed here.
+async function lookupTaskOwner(sql: Sql, taskId: string): Promise<string | null | undefined> {
+  const rows = await sql<{ owner_agent: string | null }[]>`
+    SELECT owner_agent FROM infra.a2a_tasks WHERE task_id = ${taskId}
+  `;
+  const row = rows[0];
+  return row && 'owner_agent' in row ? row.owner_agent : undefined;
+}
+
+// Bounds for answering frames that name an unknown execution (see
+// cancelUnknownExecution in handleConnection).
+const MAX_UNKNOWN_EXECUTIONS_PER_CONNECTION = 1024;
+const MAX_LOOKUP_TASK_ID_LENGTH = 256;
+
 export interface ServerWsOptions {
   db: Sql;
   registry: Registry;
@@ -657,12 +672,75 @@ function handleConnection(ws: WebSocket, _req: IncomingMessage, opts: ServerWsOp
     return true;
   }
 
+  // A reliable frame for an execution this process has neither a binding nor a
+  // terminal receipt for can never be accepted: executionIds are minted per
+  // dispatch by the server, so the binding is not merely late — it is gone (a
+  // server restart, issue #640; or an execution the server already ended). Left
+  // unanswered, the client keeps the frames unacknowledged and keeps its backend
+  // running until its pending-age limit expires, then drops the socket. Answer
+  // with an execution-scoped `task.cancel` instead, which the client treats as
+  // the fail-closed signal: it aborts that run and releases its retained
+  // frames. A cancel naming the old executionId cannot touch a newer run that
+  // reuses the taskId; the client only honors it for the matching execution.
+  //
+  // `taskId`/`executionId` are client-supplied, so the cancel is sent only when
+  // the stored task is owned by this connection's agent. The lookup is a primary
+  // key read of `owner_agent` alone (never `task_json`). Replays arrive in
+  // bursts, so each execution is looked up and answered at most once per
+  // connection, and the per-connection set is capped so a client inventing
+  // executionIds cannot turn frames into unbounded queries.
+  const unknownExecutions = new Set<string>();
+  const cancelUnknownExecution = (frame: TaskUpFrame): void => {
+    const executionId = frame.executionId;
+    if (agentId === null || executionId === undefined || frame.seq === undefined) return;
+    if (unknownExecutions.has(executionId) || unknownExecutions.size >= MAX_UNKNOWN_EXECUTIONS_PER_CONNECTION) return;
+    const conn = opts.registry.getAgent(agentId);
+    if (conn?.ws !== ws || !conn.protocolCapabilities?.includes(TASK_REPLAY_CAPABILITY)) return;
+    // No real task id comes near this; refuse to query on an absurd one.
+    if (frame.taskId.length > MAX_LOOKUP_TASK_ID_LENGTH) return;
+    unknownExecutions.add(executionId);
+    const owner = agentId;
+    const { taskId } = frame;
+    const fields = {
+      agentId: owner,
+      taskId: truncate(taskId, 128),
+      executionId: truncate(executionId, 128),
+      kind: frame.type,
+      seq: frame.seq,
+    };
+    void lookupTaskOwner(opts.db, taskId).then((ownerAgent) => {
+      // The lookup awaited; a receipt can have appeared meanwhile. A binding
+      // for this exact execution cannot (only this process mints executionIds,
+      // and it never re-binds one), so the receipt is the only thing to recheck.
+      if (opts.registry.getTerminalReceipt(executionId, owner, taskId)) return;
+      if (ownerAgent !== owner) {
+        logEvent('unknown_execution_frame', {
+          ...fields,
+          outcome: ownerAgent === undefined ? 'task_not_found' : 'not_owner',
+        });
+        return;
+      }
+      if (ws.readyState !== ws.OPEN) return;
+      ws.send(encodeFrame({ type: 'task.cancel', trigger: 'unknown_execution', taskId, executionId }));
+      logEvent('unknown_execution_frame', { ...fields, outcome: 'cancel_sent' });
+    }).catch((err: unknown) => {
+      // Not retried: the client's own pending-age expiry still bounds the run.
+      logEvent('unknown_execution_frame', {
+        ...fields,
+        outcome: 'lookup_failed',
+        error: truncate(String(err), 256),
+      });
+    });
+  };
+
   function acceptTaskFrame(
     frame: TaskUpFrame,
   ): TaskFrameAcceptance | undefined {
     const current = opts.registry.getBinding(frame.taskId);
     if (!current) {
-      return acknowledgeReceipt(frame) ? { kind: 'handled' } : undefined;
+      if (acknowledgeReceipt(frame)) return { kind: 'handled' };
+      cancelUnknownExecution(frame);
+      return undefined;
     }
     const binding = ownedBinding(frame.taskId);
     // `current` proved the task exists, so undefined here means the ownership
