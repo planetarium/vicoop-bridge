@@ -38,7 +38,9 @@ import {
   selectCallerContextVersion,
   serializeCallerContext,
 } from './caller-context.js';
-import { EXECUTION_MARKER_KEY, markMessageRequest, supportsExecutionMarking, withExecutionMarker } from './execution-marker.js';
+import {
+  EXECUTION_MARKER_KEY, markMessageRequest, noteArtifactsChanged, supportsExecutionMarking, withExecutionMarker,
+} from './execution-marker.js';
 
 /**
  * What the executor needs to run the x402 payment gate: a DB handle for the
@@ -861,6 +863,7 @@ export class WSForwardingExecutor extends AgentExecutor {
           // `message/send`) sees the same artifacts the streaming
           // consumers received.
           appendArtifactChunk(accumulatedArtifacts, event);
+          noteArtifactsChanged();
           task.artifacts = taskArtifacts(priorArtifacts, accumulatedArtifacts);
           if (polling) {
             const hasFile = event.artifact.parts.some(part => 'raw' in part || 'url' in part);

@@ -12,7 +12,9 @@ import type {
 } from '@a2x/sdk';
 import { TaskState, TERMINAL_STATES } from '@a2x/sdk';
 import { normalizeTaskParts } from './parts.js';
+import { ByteBudgetGate, artifactBytes, sharedArtifactWriteGate } from './artifact-write-gate.js';
 import { OPENAI_COMPAT_EXTENSION_URI } from '@vicoop-bridge/protocol';
+import type postgres from 'postgres';
 import type { Sql, SqlExecutor } from './db.js';
 import { PUBLIC_TASK_PROFILE, type TaskListAccess } from './task-access.js';
 import { logEvent, truncate } from './log.js';
@@ -223,6 +225,11 @@ export interface PostgresTaskStoreOptions {
   // Runtime listings require a request-local authenticated scope. Undefined
   // results fail closed; omitting the callback is for internal store consumers.
   listAccess?: () => TaskListAccess | undefined;
+
+  // Gate bounding artifact bytes held by in-flight writes (issue #640).
+  // Defaults to the process-wide gate sized by
+  // VICOOP_TASKSTORE_ARTIFACT_WRITE_BUDGET_BYTES; tests inject their own.
+  artifactWriteGate?: ByteBudgetGate;
 }
 
 // Parse the A2A_PERSIST_REQUEST_ENVELOPE env value into the store flag. Accepts
@@ -238,6 +245,7 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
   private readonly persistRequestEnvelope: boolean;
   private readonly ownerAgent: string | undefined;
   private readonly listAccess: PostgresTaskStoreOptions['listAccess'];
+  private readonly artifactWriteGate: ByteBudgetGate;
 
   constructor(
     private readonly sql: Sql,
@@ -246,6 +254,7 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
     this.persistRequestEnvelope = options?.persistRequestEnvelope ?? false;
     this.ownerAgent = options?.ownerAgent;
     this.listAccess = options?.listAccess;
+    this.artifactWriteGate = options?.artifactWriteGate ?? sharedArtifactWriteGate();
   }
 
   async createTask(params: CreateTaskParams): Promise<Task> {
@@ -412,10 +421,34 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
     let retentionStart = 0;
     let retentionMs = 0;
     const writer = executionWriter.getStore();
+    // Issue #640: avoid parsing and re-sending artifacts a write does not
+    // change. When this write replaces `artifacts` anyway, lock the row without
+    // them. When the replacement is a replay-capable dispatch's snapshot that
+    // this dispatch already committed at its current revision (see
+    // ExecutionWriter), the row keeps its stored artifacts SQL-side. The
+    // revision is captured before any await, so a later in-place mutation can
+    // only make the recorded revision conservative, never ahead of the row.
+    const snapshot = writer?.marked ? writer.artifacts : undefined;
+    const snapshotDispatchId = writer?.dispatchId;
+    const snapshotRevision = writer?.artifactsRevision ?? 0;
+    const unchangedSnapshot = snapshot !== undefined &&
+      writer?.persistedArtifactsRevision === snapshotRevision;
+    const withoutArtifacts = snapshot !== undefined || update.artifacts !== undefined;
+    let persistedSnapshot = false;
     let skipped: { reason: string; current: string | null } | undefined;
+    // Bound the artifact bytes in flight across all writes (see
+    // artifact-write-gate.ts), waiting BEFORE the transaction so a queued write
+    // holds neither a connection nor the row lock. A write whose payload is
+    // only known under the lock (it rewrites the stored artifacts) is charged
+    // there without waiting instead.
+    const outgoing = unchangedSnapshot ? undefined : snapshot ?? update.artifacts;
+    const release = await this.artifactWriteGate.acquire(artifactBytes(outgoing));
+    let releaseCharge: (() => void) | undefined;
+    const txnStart = Date.now();
+    const gateWaitMs = txnStart - startedAt;
     try {
       const merged = await this.sql.begin(async (sql) => {
-        const locked = await this.lockTask(sql, taskId);
+        const locked = await this.lockTask(sql, taskId, withoutArtifacts);
         if (!locked) {
           throw new Error(`Task not found: ${taskId}`);
         }
@@ -426,9 +459,9 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
         if (writer?.message && existing.status.state === TaskState.CANCELED &&
           (!writer.marked || writer.dispatchId === dispatchId)) {
           skipped = { reason: 'canceled', current: dispatchId };
-          return existing;
+          return withoutArtifacts ? this.withStoredArtifacts(sql, taskId, existing) : existing;
         }
-        const next: Task = { ...existing };
+        let next: Task = { ...existing };
         if (update.status !== undefined) next.status = update.status;
         if (update.artifacts !== undefined) next.artifacts = update.artifacts;
         if (update.history !== undefined) next.history = update.history;
@@ -436,7 +469,14 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
         // A replay-capable dispatch's output is its own execution's artifacts,
         // never the SDK's merge with earlier turns of a reused task ID. Legacy
         // dispatches carry no snapshot and keep the accumulated artifacts.
-        if (writer?.marked && writer.artifacts) next.artifacts = writer.artifacts.length ? writer.artifacts : undefined;
+        const replayArtifacts = writer?.marked ? writer.artifacts : undefined;
+        if (replayArtifacts) next.artifacts = replayArtifacts.length ? replayArtifacts : undefined;
+        // The writer can only lose its snapshot while the lock was pending if
+        // its dispatch was finalized meanwhile; fall back to the stored ones.
+        const rewritesStored = !replayArtifacts && update.artifacts === undefined;
+        if (withoutArtifacts && rewritesStored) {
+          next = await this.withStoredArtifacts(sql, taskId, next);
+        }
         // See ExecutionWriter (execution-marker.ts) for the write rules.
         const reason = !writer?.message ? undefined
           : !writer.marked ? (dispatchId !== null ? 'not_dispatched' : undefined)
@@ -452,10 +492,19 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
         // The marker is store-owned: keep the stored one whatever the update carries.
         next.metadata = withExecutionMarker(next.metadata as Record<string, unknown> | undefined,
           executionMarker(existing.metadata as Record<string, unknown> | undefined));
-        await this.writeTask(next, sql);
+        const ownSnapshot = replayArtifacts !== undefined && replayArtifacts === snapshot;
+        if (rewritesStored) releaseCharge = this.artifactWriteGate.charge(artifactBytes(next.artifacts));
+        await this.writeTask(next, sql, undefined, ownSnapshot && unchangedSnapshot);
+        persistedSnapshot = ownSnapshot;
         return next;
+      }).finally(() => {
+        release();
+        releaseCharge?.();
       });
-      txnMs = Date.now() - startedAt;
+      txnMs = Date.now() - txnStart;
+      if (persistedSnapshot && writer && writer.dispatchId === snapshotDispatchId && writer.artifacts === snapshot) {
+        writer.persistedArtifactsRevision = Math.max(writer.persistedArtifactsRevision ?? 0, snapshotRevision);
+      }
       if (skipped) {
         logEvent('task_store_stale_execution_write', {
           taskId, reason: skipped.reason, dispatchId: writer?.dispatchId ?? null,
@@ -482,6 +531,7 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
           taskId,
           state: merged.status.state,
           totalMs,
+          gateWaitMs,
           txnMs,
           retentionMs,
         });
@@ -495,7 +545,7 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
       // phase was in flight when it threw — a `begin()` throw (a wedged FOR
       // UPDATE / statement_timeout abort, the primary case this exists to
       // catch) would otherwise be misreported as `txnMs: 0`.
-      if (txnMs === 0) txnMs = Date.now() - startedAt;
+      if (txnMs === 0) txnMs = Date.now() - txnStart;
       else if (retentionMs === 0 && retentionStart !== 0) {
         retentionMs = Date.now() - retentionStart;
       }
@@ -503,6 +553,7 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
         taskId,
         state: update.status?.state ?? null,
         totalMs: Date.now() - startedAt,
+        gateWaitMs,
         txnMs,
         retentionMs,
         error: truncate(String(err), 500),
@@ -515,13 +566,19 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
   // execution it supersedes is already stale when bindTask fails it.
   async markExecution(taskId: string, executionId: string | undefined, artifacts: Artifact[]): Promise<void | ExecutionMark> {
     const dispatchId = executionId ?? randomUUID();
+    let releaseCharge: (() => void) | undefined;
     const terminal = await this.sql.begin(async (sql) => {
-      const locked = await this.lockTask(sql, taskId);
+      // A replay-capable dispatch drops the prior artifacts, so do not read them
+      // unless the task turns out to be terminal and is returned as it stands.
+      const locked = await this.lockTask(sql, taskId, executionId !== undefined);
       if (!locked) throw new Error(`Task not found: ${taskId}`);
-      if (TERMINAL_STATES.has(locked.task.status.state)) return locked.task;
+      if (TERMINAL_STATES.has(locked.task.status.state)) {
+        return executionId !== undefined ? this.withStoredArtifacts(sql, taskId, locked.task) : locked.task;
+      }
       // Only a replay-capable dispatch (one with a public marker) starts with
       // clean artifacts; a legacy dispatch keeps the task's accumulated ones.
       const { artifacts: prior, ...rest } = locked.task;
+      if (executionId === undefined) releaseCharge = this.artifactWriteGate.charge(artifactBytes(prior));
       await this.writeTask({
         ...rest,
         ...(executionId === undefined && prior !== undefined ? { artifacts: prior } : {}),
@@ -530,18 +587,24 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
       }, sql);
       await sql`UPDATE infra.a2a_tasks SET dispatch_id = ${dispatchId} WHERE task_id = ${taskId}`;
       return undefined;
-    });
+    }).finally(() => releaseCharge?.());
     if (terminal) return { terminal };
     const writer = executionWriter.getStore();
-    if (writer) Object.assign(writer, { message: true, marked: true, dispatchId, executionId,
-      artifacts: executionId === undefined ? undefined : artifacts });
+    if (writer) {
+      Object.assign(writer, { message: true, marked: true, dispatchId, executionId,
+        artifacts: executionId === undefined ? undefined : artifacts });
+      // The row holds none of this dispatch's artifacts: its first write sends them.
+      delete writer.persistedArtifactsRevision;
+    }
     return { failUnsent: async status => {
       // The previous writer can already have observed its dispatch as stale.
       // Keep the new private generation fenced and give it a durable terminal
       // outcome, even if no further SDK or WebSocket write ever arrives.
+      let releaseFailCharge: (() => void) | undefined;
       const result = await this.sql.begin(async sql => {
         const current = await this.lockTask(sql, taskId);
         if (!current || current.dispatchId !== dispatchId) return undefined;
+        releaseFailCharge = this.artifactWriteGate.charge(artifactBytes(current.task.artifacts));
         const failed = {
           ...current.task,
           status: TERMINAL_STATES.has(current.task.status.state) ? current.task.status : status,
@@ -549,28 +612,62 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
         };
         await this.writeTask(failed, sql);
         return failed;
-      });
+      }).finally(() => releaseFailCharge?.());
       // If finalization throws, leave the writer bound to its own generation
       // so normal dispatch-failure handling can still persist a terminal state.
-      if (writer?.dispatchId === dispatchId) Object.assign(writer, {
-        message: true, marked: false, dispatchId: undefined, executionId: undefined, artifacts: undefined,
-      });
+      if (writer?.dispatchId === dispatchId) {
+        Object.assign(writer, {
+          message: true, marked: false, dispatchId: undefined, executionId: undefined, artifacts: undefined,
+        });
+        delete writer.persistedArtifactsRevision;
+      }
       return result;
     } };
   }
 
-  private async lockTask(sql: SqlExecutor, taskId: string): Promise<{ task: Task; dispatchId: string | null } | null> {
+  // `withoutArtifacts` reads the row minus its `artifacts` key, for callers
+  // that replace them anyway: the stored Base64 is then neither transferred
+  // nor parsed (issue #640).
+  private async lockTask(
+    sql: SqlExecutor,
+    taskId: string,
+    withoutArtifacts = false,
+  ): Promise<{ task: Task; dispatchId: string | null } | null> {
+    type Row = { task_json: Task; dispatch_id: string | null };
     const rows = this.ownerAgent === undefined
-      ? await sql<{ task_json: Task; dispatch_id: string | null }[]>`
-          SELECT task_json, dispatch_id FROM infra.a2a_tasks WHERE task_id = ${taskId} FOR UPDATE
-        `
-      : await sql<{ task_json: Task; dispatch_id: string | null }[]>`
-          SELECT task_json, dispatch_id FROM infra.a2a_tasks
-          WHERE task_id = ${taskId} AND owner_agent = ${this.ownerAgent}
-          FOR UPDATE
-        `;
+      ? withoutArtifacts
+        ? await sql<Row[]>`
+            SELECT task_json - 'artifacts' AS task_json, dispatch_id FROM infra.a2a_tasks
+            WHERE task_id = ${taskId} FOR UPDATE
+          `
+        : await sql<Row[]>`
+            SELECT task_json, dispatch_id FROM infra.a2a_tasks WHERE task_id = ${taskId} FOR UPDATE
+          `
+      : withoutArtifacts
+        ? await sql<Row[]>`
+            SELECT task_json - 'artifacts' AS task_json, dispatch_id FROM infra.a2a_tasks
+            WHERE task_id = ${taskId} AND owner_agent = ${this.ownerAgent}
+            FOR UPDATE
+          `
+        : await sql<Row[]>`
+            SELECT task_json, dispatch_id FROM infra.a2a_tasks
+            WHERE task_id = ${taskId} AND owner_agent = ${this.ownerAgent}
+            FOR UPDATE
+          `;
     const row = rows[0];
     return row ? { task: normalizeTaskParts(row.task_json), dispatchId: row.dispatch_id ?? null } : null;
+  }
+
+  // Complete a task read by lockTask(..., true) with the row's stored
+  // artifacts, for the rare paths that return the stored task as it stands.
+  // The caller holds the row lock, so the row is the one lockTask scoped.
+  private async withStoredArtifacts(sql: SqlExecutor, taskId: string, task: Task): Promise<Task> {
+    const [row] = await sql<{ artifacts: Task['artifacts'] | null }[]>`
+      SELECT task_json->'artifacts' AS artifacts FROM infra.a2a_tasks WHERE task_id = ${taskId}
+    `;
+    const { artifacts: _replaced, ...rest } = task;
+    void _replaced;
+    return row?.artifacts ? normalizeTaskParts({ ...rest, artifacts: row.artifacts }) : rest;
   }
 
   async deleteTask(taskId: string): Promise<void> {
@@ -682,10 +779,16 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
   // Write (insert-or-replace) the full task row. `sql` defaults to the pool
   // connection but updateTask passes its transaction-scoped connection so the
   // row write participates in the same FOR UPDATE transaction that read it.
+  //
+  // `keepStoredArtifacts` writes everything but `artifacts`, which the row
+  // keeps as stored (absent stays absent). Only valid for an existing row
+  // locked by the caller, whose stored artifacts are known to equal
+  // `task.artifacts` (issue #640).
   private async writeTask(
     task: Task,
     sql: SqlExecutor = this.sql,
     initialBinding?: TaskAuthorizationBinding,
+    keepStoredArtifacts = false,
   ): Promise<void> {
     const ownerPrincipal = initialBinding?.principalId ?? extractOwnerPrincipal(task);
     const ownerActor = initialBinding?.actorId ?? extractAuthorizationField(task, '_actorId');
@@ -693,12 +796,17 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
       initialBinding?.profileId ?? extractAuthorizationField(task, '_authorizationProfile');
     const authorizationKey =
       initialBinding?.authorizationKey ?? extractAuthorizationField(task, '_authorizationKey');
-    const sanitized = stripSensitiveMetadata(task, {
+    const sanitized = stripSensitiveMetadata(keepStoredArtifacts ? { ...task, artifacts: undefined } : task, {
       preserveEnvelope: this.persistRequestEnvelope,
     });
     const contextId = task.contextId ?? task.id;
 
-    const persisted = sql.json(JSON.parse(JSON.stringify(sanitized)));
+    // postgres.js serializes a json parameter with a single JSON.stringify when
+    // it binds the query, which already drops `undefined` fields exactly as the
+    // former JSON.parse(JSON.stringify(...)) round trip did. That round trip
+    // only satisfied the driver's JSONValue typing, at the cost of an extra
+    // full string and a full parsed copy of every artifact per write (#640).
+    const persisted = sql.json(sanitized as unknown as postgres.JSONValue);
     if (this.ownerAgent === undefined) {
       await sql`
         INSERT INTO infra.a2a_tasks
@@ -712,7 +820,11 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
         ON CONFLICT (task_id) DO UPDATE SET
           context_id = EXCLUDED.context_id,
           state = EXCLUDED.state,
-          task_json = EXCLUDED.task_json,
+          task_json = CASE
+            WHEN ${keepStoredArtifacts} AND infra.a2a_tasks.task_json ? 'artifacts'
+              THEN EXCLUDED.task_json || jsonb_build_object('artifacts', infra.a2a_tasks.task_json->'artifacts')
+            ELSE EXCLUDED.task_json
+          END,
           owner_principal = COALESCE(infra.a2a_tasks.owner_principal, EXCLUDED.owner_principal),
           owner_actor = COALESCE(infra.a2a_tasks.owner_actor, EXCLUDED.owner_actor),
           authorization_profile = COALESCE(
@@ -737,7 +849,11 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
       ON CONFLICT (task_id) DO UPDATE SET
         context_id = EXCLUDED.context_id,
         state = EXCLUDED.state,
-        task_json = EXCLUDED.task_json,
+        task_json = CASE
+          WHEN ${keepStoredArtifacts} AND infra.a2a_tasks.task_json ? 'artifacts'
+            THEN EXCLUDED.task_json || jsonb_build_object('artifacts', infra.a2a_tasks.task_json->'artifacts')
+          ELSE EXCLUDED.task_json
+        END,
         owner_principal = COALESCE(infra.a2a_tasks.owner_principal, EXCLUDED.owner_principal),
         owner_actor = COALESCE(infra.a2a_tasks.owner_actor, EXCLUDED.owner_actor),
         authorization_profile = COALESCE(

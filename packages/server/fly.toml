@@ -35,6 +35,23 @@ primary_region = "nrt"
   # state. Left off here on purpose; flip it with `fly secrets set` / a deploy
   # when investigating, then revert (and VACUUM FULL to reclaim the disk).
   # A2A_PERSIST_REQUEST_ENVELOPE = "1"
+  # Process-wide budget (bytes) for the inline artifact payload (Base64 file
+  # bytes, text) that concurrent infra.a2a_tasks writes may hold in flight (see
+  # #640 / packages/server/src/artifact-write-gate.ts). Each artifact-bearing
+  # write keeps full serialized copies alive until Postgres answers, so without
+  # a bound N concurrent file-producing tasks can exhaust this VM's V8 heap.
+  # Writes beyond the budget queue FIFO before opening their transaction; a
+  # single write larger than the budget still runs, alone; writes that send no
+  # artifacts never wait. Two limits, both confined to clients without
+  # task-replay-v1 and to tasks/cancel:
+  #   - Not a hard bound: a write that carries no artifacts itself but rewrites
+  #     the ones already stored only learns their size under the row lock, so
+  #     it is counted but never queued.
+  #   - On message/stream the SDK attaches the artifacts to every status write
+  #     once one exists, so for such a client even a heartbeat queues here
+  #     when the budget is full.
+  # Unset → 16 MiB default; "0" disables the gate.
+  # VICOOP_TASKSTORE_ARTIFACT_WRITE_BUDGET_BYTES = "16777216"
   # Server-authoritative inactivity backstop (ms) for an in-flight task's SSE
   # stream: if the connected daemon sends NO frame — content, artifact, or
   # heartbeat task.status — for this long, the bridge fabricates a terminal

@@ -1550,3 +1550,78 @@ test('a deferred operation lookup cannot dispatch after reconnect, transfer or c
     for await (const _ of stream) void _;
   }
 });
+
+test('replay-capable polling re-sends stored file bytes only when the artifacts change (issue #640)',
+  { skip: !process.env.DATABASE_URL }, async () => {
+    const sql = createDb(process.env.DATABASE_URL!);
+    const agentId = 'artifact-carry-test';
+    const registry = new Registry();
+    registry.registerAgent({ agentId, clientId: 'client', ownerPrincipal: 'owner',
+      agentCard: makeAgentCard(), allowedCallers: [], ws: makeWsCapture().ws, connectedAt: 0,
+      protocolCapabilities: [TASK_REPLAY_CAPABILITY] });
+    const store = new PostgresTaskStore(sql, { ownerAgent: agentId });
+    const writes: { keepStoredArtifacts: boolean; artifacts: number; state: string }[] = [];
+    const spied = store as unknown as { writeTask: (task: Task, ...rest: unknown[]) => Promise<void> };
+    const writeTask = spied.writeTask.bind(store);
+    spied.writeTask = (task, ...rest) => {
+      writes.push({ keepStoredArtifacts: rest[2] === true, artifacts: task.artifacts?.length ?? 0, state: task.status.state });
+      return writeTask(task, ...rest);
+    };
+    const server = new A2XServer({
+      executor: new WSForwardingExecutor(agentId, registry, store), taskStore: store, protocolVersion: '0.3',
+    });
+    const handler = new DefaultRequestHandler(server);
+    const send = await executionWriter.run({}, () => handler.handle({
+      jsonrpc: '2.0', id: 1, method: 'message/send', params: {
+        message: { role: 'user', messageId: 'input', parts: [{ text: 'generate a file' }] },
+        configuration: { blocking: false },
+      },
+    })) as { result: Task };
+    const { id, contextId } = send.result;
+    const file = randomBytes(64 * 1024);
+    const raw = file.toString('base64');
+    const until = async (predicate: (task: Task | null) => boolean) => {
+      for (let i = 0; i < 2000; i++) {
+        const task = await store.getTask(id);
+        if (predicate(task)) return task!;
+        await delay(5);
+      }
+      assert.fail('timed out waiting for the task store');
+    };
+    try {
+      for (let i = 0; i < 1000 && !registry.getBinding(id); i++) await delay(5);
+      const binding = registry.getBinding(id);
+      assert.ok(binding?.executionId, 'replay-capable dispatch');
+      const base = { taskId: id, contextId: contextId! };
+      binding.sink.pushArtifact({ ...base, lastChunk: true,
+        artifact: { artifactId: 'file', parts: [{ raw, filename: 'f.bin' }] } });
+      await until(task => task?.artifacts?.length === 1);
+      const beforeProgress = writes.length;
+      for (let i = 0; i < 5; i++) {
+        binding.sink.pushStatus({ ...base, final: false, status: { state: TaskState.WORKING,
+          message: { role: 'agent', messageId: `progress-${i}`, parts: [{ text: `step ${i}` }] } } });
+        await until(task => task?.status.message?.messageId === `progress-${i}`);
+      }
+      const progressWrites = writes.slice(beforeProgress);
+      assert.ok(progressWrites.length >= 5, `progress writes: ${progressWrites.length}`);
+      assert.ok(progressWrites.every(w => w.keepStoredArtifacts),
+        `status-only writes must not re-send the stored file: ${JSON.stringify(progressWrites)}`);
+      const polled = await store.getTask(id);
+      assert.equal((polled?.artifacts?.[0]?.parts[0] as { raw: string }).raw, raw);
+
+      binding.sink.pushArtifact({ ...base, lastChunk: true,
+        artifact: { artifactId: 'second', parts: [{ text: 'more output' }] } });
+      await until(task => task?.artifacts?.length === 2);
+      binding.sink.pushStatus({ ...base, final: true, status: { state: TaskState.COMPLETED } });
+      binding.sink.finish();
+      const done = await until(task => task?.status.state === TaskState.COMPLETED);
+      assert.deepEqual(done.artifacts?.map(a => a.artifactId), ['file', 'second']);
+      assert.equal((done.artifacts?.[0]?.parts[0] as { raw: string }).raw, raw);
+      assert.ok(writes.some(w => !w.keepStoredArtifacts && w.artifacts === 2), 'the second artifact was sent');
+    } finally {
+      registry.getBinding(id)?.sink.finish();
+      await delay(20);
+      await store.deleteTask(id);
+      await sql.end();
+    }
+  });
