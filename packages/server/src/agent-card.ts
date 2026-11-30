@@ -99,6 +99,11 @@ export function buildAgentA2XServer(
       ? async (current, scheme) => matchingOperationNames(current, await readPolicies(current), scheme)
       : operationNamesFor,
     opts.attachments,
+    // `undefined` keeps the shared process-wide in-transit artifact-byte gate.
+    undefined,
+    // Stream inline file-artifact bytes out of the heap into the blob table when
+    // a DB is wired (artifact-blob-store.ts); no-DB deployments keep them inline.
+    opts.db,
   );
 
   const a2xServer = new A2XServer({

@@ -79,3 +79,29 @@ test('iterate stops promptly when the signal aborts', async () => {
   await consumer;
   assert.deepEqual(seen, [1]);
 });
+
+test('push returns false when the queue is closed', () => {
+  const q = new AsyncEventQueue<number>();
+  assert.equal(q.push(1), true);
+  q.end();
+  assert.equal(q.push(2), false);
+});
+
+test('discardBuffered drops buffered values and disposes each, keeping the queue open', async () => {
+  const q = new AsyncEventQueue<{ id: number }>();
+  const a = { id: 1 };
+  const b = { id: 2 };
+  q.push(a);
+  q.push(b);
+  const disposed: number[] = [];
+  q.discardBuffered((item) => disposed.push(item.id));
+  assert.deepEqual(disposed, [1, 2], 'every buffered item is disposed');
+  assert.equal(q.hasBufferedEvents, false);
+  // Queue is still open: a replacement terminal can be delivered.
+  const terminal = { id: 99 };
+  assert.equal(q.push(terminal), true);
+  q.end();
+  const seen: number[] = [];
+  for await (const v of q.iterate()) seen.push(v.id);
+  assert.deepEqual(seen, [99], 'only the post-discard terminal is yielded');
+});

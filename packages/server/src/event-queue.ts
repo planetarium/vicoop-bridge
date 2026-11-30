@@ -6,6 +6,11 @@
  * and blocks when the buffer is empty. `end()` closes the iterator;
  * pending iterations resolve with `done: true`. `fail()` causes the
  * iterator to throw on its next read.
+ *
+ * `discardBuffered()` drops every still-buffered value WITHOUT delivering it
+ * (calling an optional disposer on each) while leaving the queue open — the
+ * abort path a shed task uses to release the resident-byte charges of frames
+ * it will never persist (issue #640), then push its terminal and `end()`.
  */
 export class AsyncEventQueue<T> {
   private readonly buffer: T[] = [];
@@ -17,15 +22,29 @@ export class AsyncEventQueue<T> {
     return this.buffer.length > 0;
   }
 
-  push(item: T): void {
-    if (this.closed || this.failure) return;
+  // Returns true when the value was delivered to a waiter or buffered, false
+  // when the queue was already closed/failed and the value was dropped — so a
+  // caller that attached an external resource (e.g. a resident-byte charge) to
+  // the value can release it immediately instead of leaking it.
+  push(item: T): boolean {
+    if (this.closed || this.failure) return false;
     if (this.waiter) {
       const w = this.waiter;
       this.waiter = null;
       w({ value: item, done: false });
-      return;
+      return true;
     }
     this.buffer.push(item);
+    return true;
+  }
+
+  // Drop every buffered value without yielding it, calling `dispose` on each.
+  // The queue stays open so the caller can push a replacement terminal and then
+  // `end()`. A value already handed to a waiting consumer is NOT affected.
+  discardBuffered(dispose?: (item: T) => void): void {
+    if (this.buffer.length === 0) return;
+    const dropped = this.buffer.splice(0, this.buffer.length);
+    if (dispose) for (const item of dropped) dispose(item);
   }
 
   end(): void {

@@ -674,6 +674,32 @@ CREATE INDEX IF NOT EXISTS idx_a2a_tasks_agent_actor
 -- on a renamed dev DB doesn't leave a stale index pointing at the old column.
 DROP INDEX IF EXISTS infra.idx_a2a_tasks_context_wallet;
 
+-- Out-of-heap storage for inline file-artifact bytes (issue #640 / #641 —
+-- bridge OOM under concurrent attachments). The bytes that used to live inline
+-- in `task_json` (and pinned on the V8 heap in the in-flight task object) are
+-- streamed here instead; `task_json` keeps only a lightweight reference and the
+-- bytes are rehydrated on read. The bytes are stored as the Base64 the frame
+-- already carries (TEXT `payload`, see below), not decoded to BYTEA. Rows are
+-- owned by their task row and cascade-deleted with it, so task deletion /
+-- retention / orphan cleanup reclaim them automatically.
+-- `payload` holds the file part's Base64 bytes AS-IS (TEXT), not decoded to
+-- BYTEA: the postgres.js text protocol hex-encodes a BYTEA parameter into a
+-- doubled string on the V8 heap for every concurrent write, which is exactly
+-- the heap pressure this change exists to remove. Storing the Base64 the frame
+-- already carries means the write reuses that string (no new heap copy) and a
+-- read hands it straight back as `raw` (no re-encode). Disk cost is the natural
+-- ~4/3 Base64 size, not a doubling.
+CREATE TABLE IF NOT EXISTS infra.a2a_task_artifacts (
+  task_id     TEXT NOT NULL REFERENCES infra.a2a_tasks(task_id) ON DELETE CASCADE,
+  artifact_id TEXT NOT NULL,
+  part_index  INT  NOT NULL,
+  payload     TEXT NOT NULL,
+  media_type  TEXT,
+  filename    TEXT,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (task_id, artifact_id, part_index)
+);
+
 GRANT USAGE ON SCHEMA infra TO app_postgraphile;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA infra TO app_postgraphile;
 ALTER DEFAULT PRIVILEGES IN SCHEMA infra

@@ -20,6 +20,9 @@ import {
 import { randomUUID } from 'node:crypto';
 import type { ClientConnection, Registry, TaskBinding, TaskSink } from './registry.js';
 import { AsyncEventQueue } from './event-queue.js';
+import { estimateSerializedBytes } from './artifact-write-gate.js';
+import { pauseFor, resumeFor } from './ws-pause.js';
+import { releaseHeldArtifactRead } from './artifact-read-scope.js';
 import { logEvent } from './log.js';
 import { terminalErrorMessageFields } from './terminal-error.js';
 import { X402Gate, createPostgresX402Context, type X402Settlement } from './x402/gate.js';
@@ -43,6 +46,28 @@ import {
 import {
   EXECUTION_MARKER_KEY, markMessageRequest, noteArtifactsChanged, supportsExecutionMarking, withExecutionMarker,
 } from './execution-marker.js';
+import { ArtifactResidencyGate, sharedArtifactIngestGate } from './artifact-ingest-gate.js';
+import {
+  ARTIFACT_BLOB_REF_KEY, bufferizeArtifactFrame, inlineArtifactFrame,
+  offloadArtifactFrame, offloadFrameBytes,
+} from './artifact-blob-store.js';
+import {
+  ResidentArtifactBudget, sharedResidentArtifactBudget, type IntakeControl, type TaskResidency,
+} from './artifact-resident-budget.js';
+import {
+  TaskArtifactTotals, frameWeights, residentFrameWeight, sharedTaskArtifactCaps,
+  type TaskArtifactCapsConfig,
+} from './artifact-task-caps.js';
+
+// How long one offload INSERT batch may run before Postgres aborts it (issue
+// #640). Kept below the resident-budget pause deadline so a wedged DB fails the
+// task outright (→ release charges) rather than letting a paused socket reach
+// its shed deadline. 0 disables it.
+const OFFLOAD_STATEMENT_TIMEOUT_MS = (() => {
+  const raw = process.env.VICOOP_ARTIFACT_OFFLOAD_STATEMENT_TIMEOUT_MS;
+  const n = raw ? Number(raw) : Number.NaN;
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 8_000;
+})();
 
 /**
  * What the executor needs to run the x402 payment gate: a DB handle for the
@@ -104,6 +129,16 @@ function appendArtifactChunk(accumulated: Artifact[], event: TaskArtifactUpdateE
   existing.name = event.artifact.name ?? existing.name;
   existing.metadata = event.artifact.metadata ?? existing.metadata;
   existing.extensions = event.artifact.extensions ?? existing.extensions;
+}
+
+// Whether appendArtifactChunk will merge this frame's part into an existing
+// part instead of adding one: the same condition mergeArtifactParts applies.
+function foldsIntoExisting(accumulated: Artifact[], event: TaskArtifactUpdateEvent): boolean {
+  if (event.append !== true || event.artifact.parts.length !== 1) return false;
+  const existing = accumulated.find((a) => a.artifactId === event.artifact.artifactId);
+  if (!existing || existing.parts.length !== 1) return false;
+  return typeof (existing.parts[0] as Record<string, unknown>).text === 'string'
+    && typeof (event.artifact.parts[0] as Record<string, unknown>).text === 'string';
 }
 
 function taskArtifacts(prior: Artifact[], current: Artifact[]): Artifact[] {
@@ -246,6 +281,22 @@ export class WSForwardingExecutor extends AgentExecutor {
     private readonly x402: X402ExecutorOptions | undefined = undefined,
     private readonly operationNamesFor?: (conn: ClientConnection, scheme: OperationCallerScheme) => string[] | Promise<string[]>,
     private readonly attachments?: ManagedFiles,
+    // Process-wide in-transit artifact-byte budget (issue #640). Defaults to
+    // the shared singleton so every executor in the process charges the same
+    // budget; injectable so tests can exercise it with a small cap.
+    private readonly ingestGate: ArtifactResidencyGate = sharedArtifactIngestGate(),
+    // Connection used to stream inline file-artifact bytes out of the heap into
+    // the blob table (artifact-blob-store.ts). Absent in unit tests and on the
+    // no-DB path, where artifacts stay inline exactly as before.
+    private readonly offloadSql: Sql | undefined = undefined,
+    // Process-wide resident off-heap artifact-byte backpressure (issue #640).
+    // Pauses a flooding producer's socket when in-flight Buffers cross the cap
+    // so RSS stays bounded; sheds on a pause deadline. Defaults to the shared
+    // singleton; injectable for tests. Only engages on the offload path.
+    private readonly residentBudget: ResidentArtifactBudget = sharedResidentArtifactBudget(),
+    // Per-task cumulative artifact caps (issue #640). The deterministic stop for
+    // an endless single-task append flood that backpressure cannot catch.
+    private readonly taskCaps: TaskArtifactCapsConfig = sharedTaskArtifactCaps(),
   ) {
     super({
       runner: NOOP_RUNNER,
@@ -272,6 +323,17 @@ export class WSForwardingExecutor extends AgentExecutor {
       };
     }
     return this.gateCache.gate;
+  }
+
+  // Persist task progress. The executor never uses the stored task that comes
+  // back, so it asks the store not to read offloaded artifact bytes back
+  // (PostgresTaskStore honours `readBack: false`; other stores ignore the
+  // extra argument).
+  private async persistTask(taskId: string, update: TaskUpdate): Promise<void> {
+    const updateTask = this.taskStore.updateTask as (
+      this: TaskStore, taskId: string, update: TaskUpdate, options?: { readBack?: boolean },
+    ) => Promise<unknown>;
+    await updateTask.call(this.taskStore, taskId, update, { readBack: false });
   }
 
   override async execute(task: Task, message: Message): Promise<Task> {
@@ -397,6 +459,38 @@ export class WSForwardingExecutor extends AgentExecutor {
     return this.runTask(task, message, false);
   }
 
+  /**
+   * Build a terminal `failed` status event with a coded terminal error (issue
+   * #640): the shed (`bridge_overloaded`), per-task-cap, and offload-failure
+   * paths all deliver one of these instead of retaining artifact bytes.
+   */
+  private failureEvent(
+    taskId: string,
+    contextId: string,
+    requestedExtensions: string[] | undefined,
+    code: string,
+    message: string,
+    suffix: string,
+  ): TaskStatusUpdateEvent {
+    return {
+      taskId,
+      contextId,
+      final: true,
+      status: {
+        state: TaskState.FAILED,
+        timestamp: new Date().toISOString(),
+        message: {
+          messageId: `${taskId}-${suffix}`,
+          role: 'agent',
+          parts: [{ text: message }],
+          ...terminalErrorMessageFields({ code, message }, requestedExtensions),
+          taskId,
+          contextId,
+        },
+      },
+    };
+  }
+
   private async *runTask(
     task: Task,
     message: Message,
@@ -450,7 +544,7 @@ export class WSForwardingExecutor extends AgentExecutor {
       task.status = status;
       task.history = appendHistoryMessage(appendHistoryMessage(task.history ?? [], message), status.message);
       try {
-        await this.taskStore.updateTask(taskId, { status, history: task.history });
+        await this.persistTask(taskId, { status, history: task.history });
       } catch (err) {
         logEvent('task_persist_error', { taskId, error: String(err) });
       }
@@ -479,7 +573,7 @@ export class WSForwardingExecutor extends AgentExecutor {
         // the x402 store — but `tasks/get` should report input-required
         // rather than the state the task was loaded with.
         try {
-          await this.taskStore.updateTask(taskId, {
+          await this.persistTask(taskId, {
             status: task.status,
             history: task.history,
           });
@@ -491,12 +585,92 @@ export class WSForwardingExecutor extends AgentExecutor {
       settlement = outcome.settlement;
     }
 
+    // The SDK read this task (and, for a follow-up, its earlier files) on the
+    // way here, and a request keeps that read reserved until its response is
+    // built. An agent turn can take minutes; do not hold other callers' reads
+    // behind it.
+    releaseHeldArtifactRead();
+
     const queue = new AsyncEventQueue<TaskStatusUpdateEvent | TaskArtifactUpdateEvent>();
     const ac = new AbortController();
 
+    // In-transit artifact-byte budget (issue #640). Inline file bytes are moved
+    // out of the heap into the blob table and dropped from the task object as
+    // each frame is persisted (see the consume loop below), so the executor no
+    // longer pins every in-flight task's full artifact set — only the frames it
+    // is currently offloading. This gate bounds the SUM of those in-transit
+    // bytes across executions and WAITS when a burst would exceed it, so every
+    // task completes instead of a doomed subset being dropped. See
+    // artifact-ingest-gate.ts.
+    const ingestGate = this.ingestGate;
+    // Next free blob index per artifact id for this execution; appended frames
+    // keep counting up so their bytes never collide in the blob table.
+    const blobIndex = new Map<string, number>();
+
+    // issue #640 — resident off-heap artifact-byte backpressure. Each enqueued
+    // frame charges its resident weight; the budget pauses this agent's socket
+    // when the process-wide or per-agent cap is crossed, and sheds the task on a
+    // pause deadline. The charge for a frame is released once the consume loop
+    // has offloaded it (or dropped it). Only the offload path charges — the
+    // no-DB/unit-test path keeps bytes inline exactly as before.
+    const chargeReleases = new WeakMap<object, () => void>();
+    // Release the resident charge of a frame that will never be consumed (the
+    // queue dropped it on shed/teardown), so its bytes free immediately.
+    const disposeQueued = (item: object): void => {
+      const release = chargeReleases.get(item);
+      if (release) {
+        chargeReleases.delete(item);
+        release();
+      }
+    };
+    // Per-task cumulative caps — the deterministic stop for an endless flood.
+    const taskTotals = new TaskArtifactTotals(this.taskCaps);
+    const intake: IntakeControl = {
+      // Resolve the socket lazily so a reconnect's NEW socket is the one
+      // paused/resumed, and tolerate a gone socket. Public ws.pause/resume only
+      // (ws 8.20.x) — never a `_socket` monkeypatch.
+      pause: () => { const ws = this.registry.getAgent(this.agentId)?.ws; if (ws) pauseFor(ws, 'resident'); },
+      resume: () => { const ws = this.registry.getAgent(this.agentId)?.ws; if (ws) resumeFor(ws, 'resident'); },
+    };
+    // Assigned once the queue/binding teardown context exists below; the budget
+    // only invokes it on a pause deadline, long after this assignment runs.
+    let shedTask: () => void = () => {};
+    const residency: TaskResidency = this.offloadSql
+      ? this.residentBudget.registerTask({
+          agentId: this.agentId,
+          taskId,
+          intake,
+          onShed: () => shedTask(),
+        })
+      : { charge: () => () => {}, residentBytes: 0, dispose: () => {} };
+
     const sink: TaskSink = {
-      pushStatus: (event) => queue.push(event),
-      pushArtifact: (event) => queue.push(event),
+      // A status frame's message waits in the same queue behind any artifact
+      // being offloaded, so a producer that ignores acks could pile those up
+      // just as it could artifacts. Charge its message so the same budget
+      // paces it; released when the consume loop dequeues it.
+      pushStatus: (event) => {
+        if (!this.offloadSql) { queue.push(event); return; }
+        const release = residency.charge(estimateSerializedBytes(event));
+        chargeReleases.set(event, release);
+        if (!queue.push(event)) release();
+      },
+      // Two synchronous steps the instant a frame is enqueued, both before the
+      // next frame can arrive (only on the offload path):
+      //   1. Move its inline file bytes OFF the V8 heap into an external Buffer,
+      //      so a burst waits in external memory instead of piling Base64 into
+      //      the old-space the heap limit governs.
+      //   2. CHARGE those bytes against the resident budget, which PAUSES this
+      //      agent's socket once the cap is crossed — the bound on RSS for a
+      //      producer that ignores acks. Released when the consume loop offloads
+      //      the frame, or now if the queue already closed (shed/teardown).
+      pushArtifact: (event) => {
+        if (!this.offloadSql) { queue.push(event); return; }
+        const framed = { ...event, artifact: bufferizeArtifactFrame(event.artifact) };
+        const release = residency.charge(residentFrameWeight(framed.artifact));
+        chargeReleases.set(framed, release);
+        if (!queue.push(framed)) release();
+      },
       finish: () => queue.end(),
     };
 
@@ -670,6 +844,7 @@ export class WSForwardingExecutor extends AgentExecutor {
     }
     if (interrupted) {
       queue.end();
+      residency.dispose();
       const event = { taskId, contextId, final: true, status: interrupted.status };
       const terminal = gate && settlement
         ? await this.settleTerminal(gate, settlement, event, binding, taskId, contextId)
@@ -685,6 +860,7 @@ export class WSForwardingExecutor extends AgentExecutor {
       // This queue will never be consumed because the binding was rejected.
       // Close it now, and do not publish the AbortController into the task map.
       queue.end();
+      residency.dispose();
       const failEvent: TaskStatusUpdateEvent = {
         taskId,
         contextId,
@@ -719,7 +895,7 @@ export class WSForwardingExecutor extends AgentExecutor {
       );
       yield terminal;
       try {
-        await this.taskStore.updateTask(taskId, {
+        await this.persistTask(taskId, {
           status: task.status,
           history: task.history,
         });
@@ -758,6 +934,9 @@ export class WSForwardingExecutor extends AgentExecutor {
           },
         },
       };
+      // Nothing was dispatched, so nothing will be charged; drop out of the
+      // resident budget before the awaited settlement below can throw.
+      residency.dispose();
       // Route through the same terminal handling as any other failure. The
       // agent can disconnect between verify and here, and under `exact` the
       // payer has already been charged by that point — this is what attaches
@@ -774,7 +953,7 @@ export class WSForwardingExecutor extends AgentExecutor {
       if (this.abortControllers.get(taskId) === ac) this.abortControllers.delete(taskId);
       yield terminal;
       try {
-        await this.taskStore.updateTask(taskId, {
+        await this.persistTask(taskId, {
           status: task.status,
           history: task.history,
         });
@@ -790,6 +969,30 @@ export class WSForwardingExecutor extends AgentExecutor {
     const withOrigin = (event: TaskStatusUpdateEvent): TaskStatusUpdateEvent => executionId === undefined
       ? event
       : { ...event, metadata: { ...(event.metadata ?? {}), [EXECUTION_MARKER_KEY]: { executionId } } };
+
+    // Shed (issue #640): the resident budget calls this when this task is the
+    // biggest on a socket that stayed paused past its deadline (nothing drained
+    // — e.g. a stalled Postgres). Stop the native work, DISCARD this task's
+    // queued frames (releasing their resident charges so they are not offloaded
+    // ahead of the terminal), then deliver a retryable `bridge_overloaded`
+    // terminal and close. The consume loop settles it like any other terminal.
+    shedTask = () => {
+      logEvent('task_shed_overloaded', {
+        agentId: this.agentId, taskId, contextId,
+        residentBytes: residency.residentBytes,
+        ...(principalId !== undefined ? { principalId } : {}),
+      });
+      this.registry.sendToAgent(this.agentId, {
+        type: 'task.cancel', trigger: 'bridge_overloaded', taskId,
+        ...(binding.executionId !== undefined ? { executionId: binding.executionId } : {}),
+      });
+      queue.discardBuffered(disposeQueued);
+      queue.push(this.failureEvent(
+        taskId, contextId, requestedExtensions,
+        'bridge_overloaded', 'bridge overloaded; retry the request', 'overloaded',
+      ));
+      queue.end();
+    };
 
     // Inactivity backstop: reset on every inbound frame; on expiry, fabricate a
     // terminal `failed` status and close the queue so this generator returns
@@ -859,7 +1062,7 @@ export class WSForwardingExecutor extends AgentExecutor {
       Object.assign(pending, update);
       if (!immediate && queue.hasBufferedEvents) return;
       try {
-        await this.taskStore.updateTask(taskId, pending);
+        await this.persistTask(taskId, pending);
         pending = {};
       } catch (err) {
         logEvent('task_persist_error', { taskId, phase: 'unary_progress', error: String(err) });
@@ -870,6 +1073,7 @@ export class WSForwardingExecutor extends AgentExecutor {
       armWatchdog();
       for await (let event of queue.iterate(ac.signal)) {
         armWatchdog();
+        if (!('artifact' in event)) disposeQueued(event);
         if (gate && settlement && !deliveryAuthorized &&
           ('artifact' in event || (event.status.message?.parts.length ?? 0) > 0)) {
           const refusal = await gate.authorizeDelivery(taskId, contextId);
@@ -886,19 +1090,108 @@ export class WSForwardingExecutor extends AgentExecutor {
           }
         }
         if ('artifact' in event) {
-          // Mirror the streamed artifact onto the task object so the
-          // post-stream `getTask()` path (push notifications, sync
-          // `message/send`) sees the same artifacts the streaming
-          // consumers received.
-          appendArtifactChunk(accumulatedArtifacts, event);
-          noteArtifactsChanged();
-          task.artifacts = taskArtifacts(priorArtifacts, accumulatedArtifacts);
-          if (polling) {
-            const hasFile = event.artifact.parts.some(part => 'raw' in part || 'url' in part);
-            await checkpoint({ artifacts: task.artifacts }, hasFile && event.lastChunk !== false);
+          // Release this frame's resident-byte charge once we are done with it
+          // (after offload, or after a decision to fail). Taken in
+          // sink.pushArtifact; see the resident budget (issue #640).
+          const releaseCharge = chargeReleases.get(event);
+          chargeReleases.delete(event);
+
+          // Per-task cumulative caps (issue #640): the deterministic stop for an
+          // endless single-task append flood, which backpressure alone cannot
+          // catch (a promptly-offloaded frame never raises resident bytes, and
+          // the task never ends). Checked BEFORE offload so a capped task never
+          // writes the frame that crossed the line.
+          let failure: TaskStatusUpdateEvent | undefined;
+          let failureTrigger: 'artifact_cap_exceeded' | 'artifact_offload_failed' | undefined;
+          const breach = taskTotals.add(frameWeights(event.artifact, { folds: foldsIntoExisting(accumulatedArtifacts, event) }));
+          if (breach) {
+            logEvent('task_artifact_cap_exceeded', {
+              agentId: this.agentId, taskId, field: breach.field, value: breach.value, limit: breach.limit,
+            });
+            failure = this.failureEvent(
+              taskId, contextId, requestedExtensions, 'artifact_cap_exceeded',
+              `task exceeded its artifact ${breach.field} limit`, 'cap-exceeded',
+            );
+            failureTrigger = 'artifact_cap_exceeded';
           }
-          yield event;
-          continue;
+
+          // Stream this frame's inline file bytes out of the heap into the blob
+          // table, keeping only a lightweight reference in the task object — so
+          // neither `accumulatedArtifacts`/`task.artifacts` nor the persisted
+          // `task_json` pins the Base64 for the task's whole lifetime. The gate
+          // bounds how many frames' bytes are in transit at once; the resident
+          // budget (above) paces intake. Text/data parts stay inline. The read
+          // paths (tasks/get, blocking send, file delivery) rehydrate the bytes.
+          let retained = event;
+          if (!failure && this.offloadSql) {
+            const release = await ingestGate.acquire(offloadFrameBytes(event.artifact));
+            try {
+              const base = blobIndex.get(event.artifact.artifactId) ?? 0;
+              const { artifact: refArtifact, nextIndex } = await offloadArtifactFrame(
+                this.offloadSql, taskId, event.artifact, base, OFFLOAD_STATEMENT_TIMEOUT_MS,
+              );
+              blobIndex.set(event.artifact.artifactId, nextIndex);
+              retained = { ...event, artifact: refArtifact };
+            } catch (err) {
+              // Offload failed — FAIL the task (issue #640). Retaining the bytes
+              // inline under an unhealthy DB reintroduces exactly the unbounded
+              // off-heap growth this fix removes, so never fall back to inline.
+              logEvent('artifact_offload_error', { agentId: this.agentId, taskId, error: String(err) });
+              failure = this.failureEvent(
+                taskId, contextId, requestedExtensions, 'artifact_offload_failed',
+                'artifact storage failed', 'offload-failed',
+              );
+              failureTrigger = 'artifact_offload_failed';
+            } finally {
+              release();
+            }
+          }
+          // The resident bytes have now left the heap (persisted) or are being
+          // abandoned (failure) — release the charge either way, which resumes a
+          // paused socket once the connection falls below the low-water mark.
+          releaseCharge?.();
+
+          if (failure) {
+            // Stop native work, DISCARD any frames still queued for this task
+            // (releasing their charges), and deliver the terminal through the
+            // normal status path below (no `continue`).
+            this.registry.sendToAgent(this.agentId, {
+              type: 'task.cancel', trigger: failureTrigger!, taskId,
+              ...(binding.executionId !== undefined ? { executionId: binding.executionId } : {}),
+            });
+            queue.discardBuffered(disposeQueued);
+            event = failure;
+          } else {
+            // Mirror the (now dereferenced) artifact onto the task object so the
+            // post-stream read path (push notifications, sync `message/send`)
+            // and `tasks/get` see the same artifacts the streaming consumers
+            // received.
+            appendArtifactChunk(accumulatedArtifacts, retained);
+            noteArtifactsChanged();
+            task.artifacts = taskArtifacts(priorArtifacts, accumulatedArtifacts);
+            if (polling) {
+              const hasFile = retained.artifact.parts.some(
+                part => 'raw' in part || 'url' in part || ARTIFACT_BLOB_REF_KEY in part,
+              );
+              await checkpoint({ artifacts: task.artifacts }, hasFile && event.lastChunk !== false);
+            }
+            // The unary path (execute: blocking + nonblocking) has no streaming
+            // reader — blocking reads the rehydrated task back from the store —
+            // so it yields the dereferenced frame and never re-inflates the
+            // bytes, which keeps a concurrent nonblocking burst off the heap. A
+            // live SSE consumer (executeStream) needs the bytes on the wire, so
+            // that one frame is re-materialized from its off-heap Buffer. The
+            // SDK's streaming loop keeps what it is handed until the next
+            // status event replaces it with the task's reference form, so on
+            // this path a task's files can be inline at once; the per-task cap
+            // is what bounds that.
+            if (polling) {
+              yield retained;
+            } else {
+              yield { ...event, artifact: inlineArtifactFrame(event.artifact) };
+            }
+            continue;
+          }
         }
         // status event
         if (event.final) sawFinalEvent = true;
@@ -930,7 +1223,7 @@ export class WSForwardingExecutor extends AgentExecutor {
         if ((previousState === TaskState.AUTH_REQUIRED) !== (event.status.state === TaskState.AUTH_REQUIRED)) {
           // Approval can suspend all further frames. A failed transition must
           // surface even if there will be no later checkpoint to retry it.
-          await this.taskStore.updateTask(taskId, { ...pending, status: task.status, history });
+          await this.persistTask(taskId, { ...pending, status: task.status, history });
           pending = {};
         } else if (polling) {
           await checkpoint({ status: task.status, history }, event.final ||
@@ -955,7 +1248,7 @@ export class WSForwardingExecutor extends AgentExecutor {
       }
 
       try {
-        await this.taskStore.updateTask(taskId, {
+        await this.persistTask(taskId, {
           status: task.status,
           history: task.history,
           ...(accumulatedArtifacts.length > 0 ? { artifacts: task.artifacts } : {}),
@@ -965,6 +1258,12 @@ export class WSForwardingExecutor extends AgentExecutor {
       }
     } finally {
       clearWatchdog();
+      // Defensively release every resident-byte charge this task still holds
+      // (issue #640): any frame left buffered on an aborted stream, or a charge
+      // whose per-frame release was missed, is zeroed here so a torn-down task
+      // never leaves the budget pinned and a paused peer wedged. Also drops the
+      // task from the budget, resuming the socket if it was the last one.
+      residency.dispose();
       if (!sawFinalEvent) {
         // Closed without any client-marked-final frame — abnormal teardown.
         logEvent('task_stream_closed', {
@@ -1041,7 +1340,7 @@ export class WSForwardingExecutor extends AgentExecutor {
       timestamp: new Date().toISOString(),
     };
     try {
-      await this.taskStore.updateTask(taskId, { status: task.status });
+      await this.persistTask(taskId, { status: task.status });
     } catch (err) {
       logEvent('task_persist_error', { taskId, error: String(err) });
     }
