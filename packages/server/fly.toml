@@ -15,6 +15,40 @@ primary_region = "nrt"
   secret_name = "VICOOP_OUTBOUND_WRAPPING_KEY_B64"
 
 [env]
+  # --- Artifact memory bounds (issue #640) ---------------------------------
+  # File attachments are stored in infra.a2a_task_artifacts as they arrive and
+  # intake is paced so the process holds only bytes in transit. Everything
+  # below has a built-in default; only VICOOP_TCP_RMEM_MAX_BYTES is set here.
+  # Byte values are plain integers; "0" disables that limit.
+  #
+  #   VICOOP_TCP_RMEM_MAX_BYTES                  (unset = leave the kernel alone)
+  #     Maximum kernel TCP receive buffer per socket, applied at startup. A
+  #     paused agent connection otherwise holds up to ~6 MiB in the kernel.
+  #   VICOOP_ARTIFACT_RESIDENT_BUDGET_BYTES      48 MiB
+  #   VICOOP_ARTIFACT_RESIDENT_PER_AGENT_BYTES   16 MiB
+  #   VICOOP_ARTIFACT_RESIDENT_RESUME_FRACTION   0.5
+  #   VICOOP_ARTIFACT_PAUSE_DEADLINE_MS          10000 (capped at 20000; do not
+  #                                              set 0: a pause then has no bound)
+  #     Frames waiting to be stored: where an agent's socket is paused, when it
+  #     resumes, and how long it may stay paused before its largest task is
+  #     failed with `bridge_overloaded`.
+  #   VICOOP_INGRESS_ASSEMBLY_BUDGET_BYTES       64 MiB
+  #   VICOOP_INGRESS_PRE_AUTH_BYTES              1 MiB
+  #     Half-received WebSocket messages, process-wide and per unauthenticated
+  #     connection. Above the process-wide value messages are taken in one
+  #     connection at a time; above twice that the largest holders are closed.
+  #   VICOOP_TASK_MAX_FILE_BYTES                 48 MiB (Base64; 36 MiB raw)
+  #   VICOOP_TASK_MAX_INLINE_BYTES               16 MiB
+  #   VICOOP_TASK_MAX_ARTIFACT_PARTS             100000
+  #     Per-task totals. A task that exceeds one fails with
+  #     `artifact_cap_exceeded`. The file cap is bounded by what a single
+  #     `tasks/get` can hand back, not by storage.
+  #   VICOOP_ARTIFACT_INGEST_BUDGET_BYTES        128 MiB
+  #   VICOOP_ARTIFACT_READ_BUDGET_BYTES          64 MiB
+  #     Bytes being written to, and read back from, the artifact table at once.
+  #   VICOOP_ARTIFACT_OFFLOAD_STATEMENT_TIMEOUT_MS
+  #     Statement timeout for one artifact write.
+  VICOOP_TCP_RMEM_MAX_BYTES = "1048576"
   VICOOP_OUTBOUND_WRAPPING_KEY_FILE = "/root/vicoop-publication-wrapping.key"
   PORT = "8787"
   POSTGRAPHILE_PORT = "5433"
@@ -140,4 +174,8 @@ primary_region = "nrt"
 [[vm]]
   cpu_kind = "shared"
   cpus = 1
-  memory_mb = 512
+  # Raised from 512 for issue #640. Task attachments pass through this process
+  # on the way in and on the way out; at 512 MiB a few dozen concurrent
+  # attachment-bearing tasks left almost no headroom. The artifact memory
+  # bounds documented in the env section are sized against this value.
+  memory_mb = 1024

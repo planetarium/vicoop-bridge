@@ -37,6 +37,10 @@ import {
   stripInternalMetadata,
 } from './executor.js';
 import { IDENTITY_VC_PRESENTED_METADATA_KEY } from './identity-vc/types.js';
+import { ArtifactResidencyGate } from './artifact-ingest-gate.js';
+import { ResidentArtifactBudget } from './artifact-resident-budget.js';
+import type { TaskArtifactCapsConfig } from './artifact-task-caps.js';
+import type { Sql } from './db.js';
 
 // Issue #128 (B): the /agents/:id route stashes the verified caller's
 // principalId on `message.metadata._principalId`. The executor must (1)
@@ -976,6 +980,74 @@ test('executor merges appended artifact chunks before persisting task artifacts'
   assert.deepEqual(update.artifacts?.[0]?.parts, [{ text: 'one two' }]);
 });
 
+test('two concurrent attachment tasks both complete — the artifact budget never drops a task', async () => {
+  // issue #640: the structural fix streams inline artifact bytes out of the
+  // heap (artifact-blob-store.ts) instead of failing over-budget tasks, so the
+  // executor no longer rejects any task to stay alive. With no DB wired here the
+  // bytes stay inline, but the point under test is behavioral: a second
+  // concurrent attachment task must COMPLETE, not be failed with a budget error.
+  const { ws, sent } = makeWsCapture();
+  const registry = new Registry();
+  registry.registerAgent({
+    agentId: 'a-budget',
+    clientId: 'c-budget',
+    ownerPrincipal: 'eth:0x0',
+    agentCard: makeAgentCard(),
+    allowedCallers: [],
+    ws,
+    connectedAt: 0,
+  });
+  const taskStore = captureTaskStore();
+  // A tiny in-transit budget: under the old fail-based gate this would have
+  // rejected the second task. The wait-based gate is only exercised on the
+  // offload path (needs a DB), so here it simply never engages.
+  const gate = new ArtifactResidencyGate(100);
+  const executor = new WSForwardingExecutor('a-budget', registry, taskStore, 0, undefined, undefined, undefined, gate);
+
+  const artifactPush = (taskId: string, contextId: string, artifactId: string) => ({
+    taskId,
+    contextId,
+    artifact: { artifactId, parts: [{ raw: 'A'.repeat(60), filename: 'f.bin' }] },
+  });
+
+  const run = async (id: string, ctx: string, artifactId: string) => {
+    const task = {
+      id, contextId: ctx,
+      status: { state: TaskState.SUBMITTED, timestamp: new Date().toISOString() },
+    } as unknown as Task;
+    const msg = { role: 'user', parts: [{ kind: 'text', text: 'hi' }], messageId: `m-${id}` } as unknown as Message;
+    const gen = executor.executeStream(task, msg);
+    const first = gen.next();
+    const binding = registry.getBinding(id)!;
+    binding.sink.pushArtifact(artifactPush(id, ctx, artifactId));
+    binding.sink.pushStatus({
+      taskId: id, contextId: ctx, final: true,
+      status: { state: TaskState.COMPLETED, timestamp: new Date().toISOString() },
+    });
+    binding.sink.finish();
+    await first;
+    for await (const _event of gen) void _event;
+    return task;
+  };
+
+  const taskA = await run('t-budget-a', 'ctx-a', 'a1');
+  const taskB = await run('t-budget-b', 'ctx-b', 'b1');
+
+  // Both complete — nothing is failed with a budget error, and no task.cancel
+  // for an artifact budget was ever sent.
+  assert.equal(taskA.status.state, TaskState.COMPLETED);
+  assert.equal(taskB.status.state, TaskState.COMPLETED);
+  assert.ok(!sent.map(raw => JSON.parse(raw)).some(f => f.trigger === 'artifact_budget_exceeded'));
+  for (const [id, artifactId] of [['t-budget-a', 'a1'], ['t-budget-b', 'b1']] as const) {
+    const persisted = taskStore.updates.find(u =>
+      (u as { artifacts?: Artifact[] }).artifacts?.some(a => a.artifactId === artifactId)) as { artifacts?: Artifact[] } | undefined;
+    assert.ok(persisted, `${id} persists its artifact`);
+    assert.equal((persisted!.artifacts!.find(a => a.artifactId === artifactId)!.parts[0] as { raw: string }).raw, 'A'.repeat(60));
+  }
+  // The wait-based gate was never engaged (no offload connection).
+  assert.equal(gate.residentBytes, 0);
+});
+
 test('executor persists history when agent is unreachable', async () => {
   const registry = new Registry();
   const taskStore = captureTaskStore();
@@ -1625,6 +1697,191 @@ test('replay-capable polling re-sends stored file bytes only when the artifacts 
       await sql.end();
     }
   });
+
+// ---------------------------------------------------------------------------
+// issue #640 — resident backpressure, per-task caps, offload-failure handling.
+// ---------------------------------------------------------------------------
+
+// A fake offload connection: a tagged-template that records/﻿ignores the INSERT
+// (or throws, to exercise the offload-failure path), plus the `begin`/`unsafe`
+// surface offloadArtifactFrame uses when a statement_timeout is configured.
+function fakeOffloadSql(opts: { fail?: boolean } = {}): Sql {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const tag: any = async () => {
+    if (opts.fail) throw new Error('offload db down');
+    return [];
+  };
+  tag.unsafe = async () => [];
+  tag.begin = (fn: (tx: unknown) => unknown) => fn(tag);
+  return tag as unknown as Sql;
+}
+
+function makeWsPauseCapture(): { ws: WebSocket; sent: string[]; paused: number; resumed: number } {
+  const sent: string[] = [];
+  const counters = { paused: 0, resumed: 0 };
+  const ws = {
+    close: () => undefined,
+    send: (data: string | Buffer) => sent.push(typeof data === 'string' ? data : data.toString('utf-8')),
+    pause: () => { counters.paused++; },
+    resume: () => { counters.resumed++; },
+  } as unknown as WebSocket;
+  return { ws, sent, get paused() { return counters.paused; }, get resumed() { return counters.resumed; } };
+}
+
+function runToFailure(executor: WSForwardingExecutor, registry: Registry, id: string, frames: (binding: ReturnType<Registry['getBinding']> & object) => void) {
+  const task = {
+    id, contextId: id,
+    status: { state: TaskState.SUBMITTED, timestamp: new Date().toISOString() },
+  } as unknown as Task;
+  const msg = { role: 'user', parts: [{ kind: 'text', text: 'hi' }], messageId: `m-${id}` } as unknown as Message;
+  const gen = executor.executeStream(task, msg);
+  const first = gen.next();
+  const binding = registry.getBinding(id)!;
+  frames(binding);
+  return { task, gen, first, binding };
+}
+
+const bigCaps = (over: Partial<TaskArtifactCapsConfig> = {}): TaskArtifactCapsConfig => ({
+  maxFileBytes: 1_000_000_000, maxInlineBytes: 1_000_000_000, maxParts: 1_000_000, ...over,
+});
+
+test('per-task file-byte cap fails the task with artifact_cap_exceeded', async () => {
+  const { ws, sent } = makeWsCapture();
+  const registry = new Registry();
+  registry.registerAgent({
+    agentId: 'cap', clientId: 'c', ownerPrincipal: 'eth:0x0',
+    agentCard: makeAgentCard(), allowedCallers: [], ws, connectedAt: 0,
+  });
+  const taskStore = captureTaskStore();
+  const budget = new ResidentArtifactBudget({ processCapBytes: 0, perAgentCapBytes: 0, resumeFraction: 0.5, pauseDeadlineMs: 0 });
+  const executor = new WSForwardingExecutor(
+    'cap', registry, taskStore, 0, undefined, undefined, undefined, undefined,
+    fakeOffloadSql(), budget, bigCaps({ maxFileBytes: 150 }),
+  );
+
+  const { task, gen, first } = runToFailure(executor, registry, 't-cap', (binding) => {
+    for (const aid of ['a', 'b']) {
+      binding.sink.pushArtifact({
+        taskId: 't-cap', contextId: 't-cap',
+        artifact: { artifactId: aid, parts: [{ raw: 'A'.repeat(100), filename: 'f.bin' }] },
+      });
+    }
+  });
+  await first;
+  for await (const _e of gen) void _e;
+
+  assert.equal(task.status.state, TaskState.FAILED);
+  const cancels = sent.map((r) => JSON.parse(r)).filter((f) => f.type === 'task.cancel');
+  assert.ok(cancels.some((f) => f.trigger === 'artifact_cap_exceeded'), 'task.cancel(artifact_cap_exceeded) sent');
+  assert.equal(budget.residentBytes, 0, 'all resident charges released after failure');
+});
+
+test('offload failure fails the task and never retains bytes inline', async () => {
+  const { ws, sent } = makeWsCapture();
+  const registry = new Registry();
+  registry.registerAgent({
+    agentId: 'off', clientId: 'c', ownerPrincipal: 'eth:0x0',
+    agentCard: makeAgentCard(), allowedCallers: [], ws, connectedAt: 0,
+  });
+  const taskStore = captureTaskStore();
+  const budget = new ResidentArtifactBudget({ processCapBytes: 0, perAgentCapBytes: 0, resumeFraction: 0.5, pauseDeadlineMs: 0 });
+  const executor = new WSForwardingExecutor(
+    'off', registry, taskStore, 0, undefined, undefined, undefined, undefined,
+    fakeOffloadSql({ fail: true }), budget, bigCaps(),
+  );
+
+  const { task, gen, first } = runToFailure(executor, registry, 't-off', (binding) => {
+    binding.sink.pushArtifact({
+      taskId: 't-off', contextId: 't-off',
+      artifact: { artifactId: 'a', parts: [{ raw: 'A'.repeat(100), filename: 'f.bin' }] },
+    });
+  });
+  await first;
+  for await (const _e of gen) void _e;
+
+  assert.equal(task.status.state, TaskState.FAILED);
+  const cancels = sent.map((r) => JSON.parse(r)).filter((f) => f.type === 'task.cancel');
+  assert.ok(cancels.some((f) => f.trigger === 'artifact_offload_failed'), 'task.cancel(artifact_offload_failed) sent');
+  // No artifact carrying inline file bytes was ever persisted.
+  const persistedInline = taskStore.updates.some((u) =>
+    (u as { artifacts?: Artifact[] }).artifacts?.some((a) =>
+      a.parts.some((p) => typeof (p as { raw?: unknown }).raw === 'string')));
+  assert.equal(persistedInline, false, 'offload failure never falls back to inline bytes');
+  assert.equal(budget.residentBytes, 0);
+});
+
+test('queued status messages are charged to the resident budget and released as they are consumed', async () => {
+  const cap = makeWsPauseCapture();
+  const registry = new Registry();
+  registry.registerAgent({
+    agentId: 'chatty', clientId: 'c', ownerPrincipal: 'eth:0x0',
+    agentCard: makeAgentCard(), allowedCallers: [], ws: cap.ws, connectedAt: 0,
+  });
+  const taskStore = captureTaskStore();
+  const budget = new ResidentArtifactBudget({ processCapBytes: 100_000, perAgentCapBytes: 1_000, resumeFraction: 0.5, pauseDeadlineMs: 0 });
+  const executor = new WSForwardingExecutor(
+    'chatty', registry, taskStore, 0, undefined, undefined, undefined, undefined,
+    fakeOffloadSql(), budget, bigCaps(),
+  );
+
+  const { gen, first } = runToFailure(executor, registry, 't-chatty', (binding) => {
+    for (let i = 0; i < 4; i++) {
+      binding.sink.pushStatus({
+        taskId: 't-chatty', contextId: 't-chatty', final: false,
+        status: {
+          state: TaskState.WORKING, timestamp: new Date().toISOString(),
+          message: { messageId: `m${i}`, role: 'agent', parts: [{ text: 'x'.repeat(500) }] },
+        },
+      } as never);
+    }
+    binding.sink.pushStatus({
+      taskId: 't-chatty', contextId: 't-chatty', final: true,
+      status: { state: TaskState.COMPLETED, timestamp: new Date().toISOString() },
+    });
+    binding.sink.finish();
+  });
+  assert.ok(cap.paused >= 1, 'a backlog of status messages pauses the socket like artifacts do');
+  await first;
+  for await (const _e of gen) void _e;
+  assert.ok(cap.resumed >= 1);
+  assert.equal(budget.residentBytes, 0, 'every status charge was released');
+});
+
+test('a flooding producer is paused and resumes once the queue drains (backpressure)', async () => {
+  const cap = makeWsPauseCapture();
+  const registry = new Registry();
+  registry.registerAgent({
+    agentId: 'flood', clientId: 'c', ownerPrincipal: 'eth:0x0',
+    agentCard: makeAgentCard(), allowedCallers: [], ws: cap.ws, connectedAt: 0,
+  });
+  const taskStore = captureTaskStore();
+  // Tiny per-agent cap so a short synchronous burst crosses it.
+  const budget = new ResidentArtifactBudget({ processCapBytes: 10_000, perAgentCapBytes: 150, resumeFraction: 0.5, pauseDeadlineMs: 0 });
+  const executor = new WSForwardingExecutor(
+    'flood', registry, taskStore, 0, undefined, undefined, undefined, undefined,
+    fakeOffloadSql(), budget, bigCaps(),
+  );
+
+  const { gen, first } = runToFailure(executor, registry, 't-flood', (binding) => {
+    // Three 100-byte frames charged synchronously before the consume loop drains.
+    for (const aid of ['a', 'b', 'c']) {
+      binding.sink.pushArtifact({
+        taskId: 't-flood', contextId: 't-flood',
+        artifact: { artifactId: aid, parts: [{ raw: 'A'.repeat(100), filename: 'f.bin' }] },
+      });
+    }
+    binding.sink.pushStatus({
+      taskId: 't-flood', contextId: 't-flood', final: true,
+      status: { state: TaskState.COMPLETED, timestamp: new Date().toISOString() },
+    });
+    binding.sink.finish();
+  });
+  assert.ok(cap.paused >= 1, 'the flooding socket is paused once the per-agent cap is crossed');
+  await first;
+  for await (const _e of gen) void _e;
+  assert.ok(cap.resumed >= 1, 'the socket resumes once the backlog drains');
+  assert.equal(budget.residentBytes, 0);
+});
 
 test('a transfer during task marker persistence cannot receive a signed input URL', async () => {
   const registry = new Registry();

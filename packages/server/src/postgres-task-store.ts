@@ -13,6 +13,9 @@ import type {
 import { TaskState, TERMINAL_STATES } from '@a2x/sdk';
 import { normalizeTaskParts } from './parts.js';
 import { ByteBudgetGate, artifactBytes, sharedArtifactWriteGate } from './artifact-write-gate.js';
+import { blobRefArtifactIds, hasBlobRefs, rehydrateTaskArtifacts } from './artifact-blob-store.js';
+import { currentArtifactReadScope, releaseHeldArtifactRead } from './artifact-read-scope.js';
+import { sharedArtifactReadGate } from './artifact-ingest-gate.js';
 import { OPENAI_COMPAT_EXTENSION_URI } from '@vicoop-bridge/protocol';
 import type postgres from 'postgres';
 import type { Sql, SqlExecutor } from './db.js';
@@ -287,6 +290,73 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
     return task;
   }
 
+  // Rehydrate a task's offloaded file-artifact bytes (artifact-blob-store.ts)
+  // before it is returned to a caller, so the external A2A contract still hands
+  // back inline bytes. No-op (and no query) for tasks with no offloaded bytes:
+  // legacy inline rows and file-less tasks are untouched. The materialization is
+  // charged against the shared in-transit byte budget and WAITS when a burst of
+  // concurrent reads (e.g. many detached tasks finishing at once) would
+  // otherwise land every task's bytes on the heap together. The small size
+  // probe runs before the gate is acquired, so a waiter holds no DB connection.
+  private shouldReadBack(requested: boolean | undefined): boolean {
+    if (requested !== undefined) return requested;
+    return currentArtifactReadScope()?.streaming !== true;
+  }
+
+  private async rehydrateForRead(task: Task): Promise<Task> {
+    return (await this.rehydrateManyForRead([task]))[0]!;
+  }
+
+  // Rehydrate every task of one read under a single reservation for their
+  // combined size. Taking one reservation per task would let a read of several
+  // tasks hold some and wait for the rest, against itself.
+  private async rehydrateManyForRead(tasks: Task[]): Promise<Task[]> {
+    if (!tasks.some((task) => hasBlobRefs(task.artifacts))) return tasks;
+    const scope = currentArtifactReadScope();
+    const read = async (): Promise<Task[]> => {
+      let total = 0;
+      for (const task of tasks) {
+        if (!hasBlobRefs(task.artifacts)) continue;
+        const [sized] = await this.sql<{ total: string | number }[]>`
+          SELECT COALESCE(sum(octet_length(payload)), 0)::bigint AS total
+          FROM infra.a2a_task_artifacts
+          WHERE task_id = ${task.id} AND artifact_id = ANY(${blobRefArtifactIds(task.artifacts)})
+        `;
+        // payload is already Base64, so its stored length is what lands on the heap.
+        total += Number(sized?.total ?? 0);
+      }
+      // Reads use their own gate (not the ingest/offload write gate) so a read
+      // burst cannot starve offload drain and keep producer sockets paused.
+      const gate = sharedArtifactReadGate();
+      // One task is bounded by the per-task cap. A page of them is not, and
+      // the gate admits an oversized read alone rather than refusing it, so a
+      // listing that would not fit is refused here instead of being built.
+      if (tasks.length > 1 && gate.budgetBytes > 0 && total > gate.budgetBytes) {
+        throw new Error(
+          `the artifacts of the ${tasks.length} requested tasks total ${total} bytes, over the ${gate.budgetBytes}-byte read limit; ` +
+          'request fewer tasks at once, or fetch them individually',
+        );
+      }
+      // Inside a request scope the reservation is kept until the response has
+      // been built, because the rehydrated tasks are still in memory until
+      // then. Give up whatever this request already holds first.
+      releaseHeldArtifactRead();
+      const release = await gate.acquire(total);
+      try {
+        const out: Task[] = [];
+        for (const task of tasks) out.push(await rehydrateTaskArtifacts(this.sql, task));
+        if (scope) scope.hold(release);
+        return out;
+      } catch (err) {
+        release();
+        throw err;
+      } finally {
+        if (!scope) release();
+      }
+    };
+    return scope ? scope.exclusive(read) : read();
+  }
+
   async getTask(taskId: string): Promise<Task | null> {
     const rows = this.ownerAgent === undefined
       ? await this.sql<{ task_json: Task }[]>`
@@ -303,7 +373,7 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
     // fetch, so carrying the envelope here is not a bloat concern. The envelope
     // is never read back for request forwarding (the gateway re-sends it every
     // turn), so returning it here changes no execution behavior.
-    return rows[0] ? normalizeTaskParts(rows[0].task_json) : null;
+    return rows[0] ? normalizeTaskParts(await this.rehydrateForRead(rows[0].task_json)) : null;
   }
 
   async listTasks(params: ListTasksParams): Promise<ListTasksResult> {
@@ -374,17 +444,24 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
       OFFSET ${offset}
       LIMIT ${pageSize}
     `;
-    const tasks = rows.map(({ task_json }) => normalizeTaskParts({
-      ...task_json,
-      ...(params.historyLength !== undefined
-        ? {
-            history: params.historyLength === 0
-              ? []
-              : (task_json.history ?? []).slice(-params.historyLength),
-          }
-        : {}),
-      ...(!params.includeArtifacts ? { artifacts: undefined } : {}),
-    }));
+    const shapedTasks = rows.map(({ task_json }) => {
+      const shaped: Task = {
+        ...task_json,
+        ...(params.historyLength !== undefined
+          ? {
+              history: params.historyLength === 0
+                ? []
+                : (task_json.history ?? []).slice(-params.historyLength),
+            }
+          : {}),
+        ...(!params.includeArtifacts ? { artifacts: undefined } : {}),
+      };
+      return shaped;
+    });
+    // Offloaded bytes are rehydrated only when artifacts are actually
+    // returned; the default listing (artifacts dropped) never touches blobs.
+    const tasks = (params.includeArtifacts ? await this.rehydrateManyForRead(shapedTasks) : shapedTasks)
+      .map((task) => normalizeTaskParts(task));
     const nextOffset = offset + tasks.length;
     return {
       tasks,
@@ -394,7 +471,18 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
     };
   }
 
-  async updateTask(taskId: string, update: TaskUpdate): Promise<Task> {
+  // The returned task has its offloaded artifact bytes read back only when
+  // someone will read them. Reading every blob of the task back costs memory
+  // proportional to its whole artifact set, per write:
+  //   - `options.readBack: false` never reads back. The executor uses it; it
+  //     discards the result.
+  //   - With no option (the SDK's calls), bytes are read back, because the SDK
+  //     returns some of these results to the caller (the accepted task of a
+  //     nonblocking send, the final task of a blocking one) — except inside a
+  //     streaming request, where the SDK writes once per event and reads only
+  //     `status` off the result (see artifact-read-scope.ts).
+  async updateTask(taskId: string, update: TaskUpdate, options?: { readBack?: boolean }): Promise<Task> {
+    const readBack = options?.readBack;
     // read-modify-write must be serialized per task row. Two concurrent
     // updateTask calls for the same taskId (e.g. executeStream's terminal
     // save racing message/cancel's save — separate HTTP requests) would
@@ -511,7 +599,7 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
           executionId: writer?.executionId ?? null, currentDispatchId: skipped.current,
           state: update.status?.state ?? null,
         });
-        return merged;
+        return this.shouldReadBack(readBack) ? this.rehydrateForRead(merged) : merged;
       }
       // Retention runs AFTER the transaction commits, on the pool connection —
       // deliberately NOT inside the FOR UPDATE transaction. Two same-context
@@ -536,7 +624,10 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
           retentionMs,
         });
       }
-      return merged;
+      // Blocking message/send returns this task to the caller directly (the SDK
+      // reads its artifacts off updateTask's result), so the offloaded file
+      // bytes must be rehydrated here as well as on getTask.
+      return this.shouldReadBack(readBack) ? this.rehydrateForRead(merged) : merged;
     } catch (err) {
       // Surface the timing on the failure path too. The SDK's streamed
       // updateTask (@a2x/sdk `_handleStreamMessage`) is un-caught, so a throw
@@ -728,7 +819,9 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
     // the read amplification #409 removed, and replay never needs it (the
     // gateway re-sends the envelope every turn). Forensic access to the retained
     // envelope is via getTask / SQL instead.
-    return rows.map((r) => normalizeTaskParts(stripPersistedEnvelope(r.task_json))).reverse();
+    const rehydrated = (await this.rehydrateManyForRead(rows.map((r) => r.task_json)))
+      .map((task) => normalizeTaskParts(stripPersistedEnvelope(task)));
+    return rehydrated.reverse();
   }
 
   /**

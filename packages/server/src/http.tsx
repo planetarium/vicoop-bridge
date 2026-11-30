@@ -1,3 +1,4 @@
+import { iterateInArtifactReadScope, openArtifactReadScope } from './artifact-read-scope.js';
 import { bodyLimit } from 'hono/body-limit';
 import { UploadDescriptor, MANAGED_FILE_PREFIX, MANAGED_FILES_CAPABILITY } from '@vicoop-bridge/protocol';
 import { AttachmentError, attachmentScope, type ManagedFiles } from './managed-files.js';
@@ -334,6 +335,34 @@ export function createHttpApp(opts: ServerHttpOptions): Hono {
     return operation?.name === 'message.stream'
       ? { agentId: conn.agentId, transport, ...(operation.taskId !== undefined ? { taskId: operation.taskId } : {}) }
       : undefined;
+  }
+
+  const isEventStream = (value: unknown): value is AsyncGenerator<unknown> =>
+    !!value && typeof value === 'object' && Symbol.asyncIterator in (value as object);
+
+  // Run an agent request inside an artifact read scope (artifact-read-scope.ts):
+  // reads of offloaded bytes stay reserved until the response has been built,
+  // and a streaming request is marked so the store does not read bytes back on
+  // the SDK's per-event writes. `streamOf`/`withStream` locate the event
+  // stream when it is nested inside the handler's result.
+  async function inArtifactReadScope<T, R>(
+    handle: () => Promise<T>,
+    respond: (result: T) => R | Promise<R>,
+    streamOf: (result: T) => unknown = (result) => result,
+    withStream: (result: T, stream: AsyncGenerator<unknown>) => T = (_result, stream) => stream as T,
+  ): Promise<R> {
+    const scope = openArtifactReadScope();
+    try {
+      let result: T = await scope.run(handle);
+      const events = streamOf(result);
+      if (isEventStream(events)) {
+        scope.streaming = true;
+        result = withStream(result, iterateInArtifactReadScope(scope, events));
+      }
+      return await scope.run(() => respond(result));
+    } finally {
+      scope.close();
+    }
   }
 
   // `detach` (message/stream only): keep the execution running if the client
@@ -1467,8 +1496,10 @@ export function createHttpApp(opts: ServerHttpOptions): Hono {
     if (taskRejection) return taskRejection;
     await prepareAgentRequestBody(parsed, c, caller, conn, 'jsonrpc');
     const handler = getHandlerForConn(conn);
-    const result = await handler.handle(parsed);
-    return handleHandlerResult(await renderResult(c, result), c, streamDetach(conn, operation, 'jsonrpc-v0.3'));
+    return inArtifactReadScope(
+      () => handler.handle(parsed),
+      async (result) => handleHandlerResult(await renderResult(c, result), c, streamDetach(conn, operation, 'jsonrpc-v0.3')),
+    );
   });
 
   // A2A v1 JSON-RPC binding. v1 method names and wire shapes are handled by a
@@ -1492,8 +1523,10 @@ export function createHttpApp(opts: ServerHttpOptions): Hono {
     );
     if (taskRejection) return taskRejection;
     await prepareAgentRequestBody(body, c, caller, conn, 'jsonrpc');
-    const result = await getHandlerV1ForConn(conn).handle(body, getRequestContext(c));
-    return handleHandlerResult(await renderResult(c, result), c, streamDetach(conn, operation, 'jsonrpc-v1'));
+    return inArtifactReadScope(
+      () => getHandlerV1ForConn(conn).handle(body, getRequestContext(c)),
+      async (result) => handleHandlerResult(await renderResult(c, result), c, streamDetach(conn, operation, 'jsonrpc-v1')),
+    );
   });
 
   // A2A v1 HTTP+JSON binding. Operation paths are relative to the same base
@@ -1540,13 +1573,22 @@ export function createHttpApp(opts: ServerHttpOptions): Hono {
     requestUrl.searchParams.delete('taskId');
     delete context.query?.id;
     delete context.query?.taskId;
-    const response = await getHttpJsonV1ForConn(conn).handle({
-      method: c.req.method,
-      url: requestUrl.toString(),
-      body,
-      context,
-    });
-    return handleHttpJsonResponse({ ...response, body: await renderResult(c, response.body) }, streamDetach(conn, operation, 'http-json-v1'));
+    return inArtifactReadScope(
+      async () => {
+        const response: HttpJsonResponse = await getHttpJsonV1ForConn(conn).handle({
+          method: c.req.method,
+          url: requestUrl.toString(),
+          body,
+          context,
+        });
+        return response;
+      },
+      async (response) => handleHttpJsonResponse(
+        { ...response, body: await renderResult(c, response.body) }, streamDetach(conn, operation, 'http-json-v1'),
+      ),
+      (response) => response.body,
+      (response, body) => ({ ...response, body }),
+    );
   });
 
   // Admin UI — serve static SPA from /admin

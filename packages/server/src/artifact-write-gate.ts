@@ -105,7 +105,16 @@ export function sharedArtifactWriteGate(): ByteBudgetGate {
 // structure without building a string.
 export function estimateSerializedBytes(value: unknown, depth = 0): number {
   if (typeof value === 'string') return value.length + 2;
-  if (value === null || typeof value !== 'object' || depth > 64) return 8;
+  if (value === null || typeof value !== 'object') return 8;
+  if (depth > 64) {
+    // Too deep to keep walking recursively, but it still has a size: measure
+    // it the direct way rather than calling it negligible.
+    try {
+      return JSON.stringify(value)?.length ?? 8;
+    } catch {
+      return 8;
+    }
+  }
   let total = 2;
   if (Array.isArray(value)) {
     for (const item of value) total += estimateSerializedBytes(item, depth + 1) + 1;

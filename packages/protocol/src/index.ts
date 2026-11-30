@@ -643,11 +643,18 @@ export const TaskAssignFrame = z.object({
 
 const TaskCancelTrigger = z.enum([
   'explicit_request', 'approval_deadline', 'payment_refused', 'invalid_approval',
-  'invalid_proposal', 'invalid_frame',
+  'invalid_proposal', 'invalid_frame', 'artifact_budget_exceeded',
   // The bridge has no live binding or terminal receipt for the frame's
   // execution (for example after a server restart), so nothing it sends can
   // ever be accepted. Older clients parse it as no trigger and still cancel.
   'unknown_execution',
+  // Resident off-heap artifact-byte backpressure (issue #640): the bridge shed
+  // this task because its connection stayed paused past the deadline
+  // (`bridge_overloaded`), the task crossed a per-task cumulative artifact cap
+  // (`artifact_cap_exceeded`), or persisting an artifact frame failed
+  // (`artifact_offload_failed`). Older clients parse these as no trigger and
+  // still cancel.
+  'bridge_overloaded', 'artifact_cap_exceeded', 'artifact_offload_failed',
 ]);
 export const TaskCancelFrame = z.object({
   // Unknown future trigger labels must never prevent cancellation.

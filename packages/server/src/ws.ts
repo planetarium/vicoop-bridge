@@ -37,6 +37,9 @@ import { resolveHelloAgentCard } from './card-resolver.js';
 import { terminalErrorMessageFields } from './terminal-error.js';
 import { resolveUsageResponse } from './usage-rpc.js';
 import { parseX402Pricing } from './x402/pricing.js';
+import { sharedResidentArtifactBudget, type ResidentArtifactBudget } from './artifact-resident-budget.js';
+import { isPausedFor, pauseFor, resumeFor } from './ws-pause.js';
+import { sharedIngressAssemblyBudget, type IngressAssemblyBudget } from './ingress-assembly-budget.js';
 
 type TaskUpFrame = Extract<UpFrame, { taskId: string }>;
 type TaskFrameAcceptance =
@@ -101,6 +104,9 @@ export interface ServerWsOptions {
   outboundSigner?: PublicationAuthority['signRequest'];
   prepareOutboundRegistration?: PublicationAuthority['prepareRegistration'];
   helloTimeoutMs?: number;
+  // Default to the process-wide singletons; injectable for tests.
+  residentBudget?: ResidentArtifactBudget;
+  ingressBudget?: IngressAssemblyBudget;
 }
 
 // Largest WebSocket message the bridge will assemble at all, authenticated or
@@ -115,8 +121,11 @@ export function attachWsServer(server: Server, opts: ServerWsOptions): void {
     // what an unauthenticated peer can make each connection hold before our own
     // pre-auth budget is ever consulted — several connections would be enough
     // to exhaust the deployment. Set well above any legitimate frame (the
-    // client refuses to buffer one this large) and comfortably above the
-    // pre-auth budget, so it bounds abuse without truncating real traffic.
+    // client refuses to buffer one this large), so it bounds abuse without
+    // truncating real traffic. It is a per-connection limit only: what all
+    // connections may hold in half-received messages at once, and what a
+    // connection may send before it authenticates, is bounded separately by
+    // the ingress assembly budget in handleConnection.
     maxPayload: MAX_INGRESS_BYTES,
   });
 
@@ -270,8 +279,41 @@ function wireStatusToA2X(
   };
 }
 
-function handleConnection(ws: WebSocket, _req: IncomingMessage, opts: ServerWsOptions): void {
+function handleConnection(ws: WebSocket, req: IncomingMessage, opts: ServerWsOptions): void {
   let agentId: string | null = null;
+
+  // Bytes `ws` holds while a message is still arriving are bounded here, not
+  // by the resident-artifact budget (which only sees complete frames). An
+  // evicted connection is terminated rather than closed gracefully: the point
+  // is to drop its buffer now, and a peer that stalls mid-message would not
+  // complete a close handshake either. The resulting abnormal close leaves an
+  // authenticated agent's tasks eligible for the ordinary reconnect grace.
+  const transport = req.socket;
+  const ingress = (opts.ingressBudget ?? sharedIngressAssemblyBudget()).track(transport, (reason) => {
+    logEvent('client_ingress_evicted', { reason, agentId: agentId ?? undefined });
+    ws.terminate();
+  }, {
+    pause: () => pauseFor(ws, 'ingress'),
+    resume: () => resumeFor(ws, 'ingress'),
+    heldElsewhere: () => isPausedFor(ws, 'resident'),
+  });
+  // Registered after `ws` attached its own listener, so by the time this runs
+  // any message completed by the same chunk has already been emitted.
+  // Once the socket is closing — the library rejected a frame (e.g. 1009 for
+  // one over `maxPayload`) or either side started a close — `ws` no longer
+  // assembles anything from it, so what still arrives is not held and must not
+  // be counted; counting it would turn the library's own close code into an
+  // abrupt termination.
+  const onTransportData = (): void => {
+    if (ws.readyState !== ws.OPEN) { ingress.dispose(); return; }
+    ingress.onData();
+  };
+  transport.on('data', onTransportData);
+  // A client control frame is a 2-byte header, a 4-byte mask and a payload of
+  // at most 125 bytes.
+  const onControlFrame = (data: Buffer): void => ingress.onControlFrame(data.length + 6);
+  ws.on('ping', onControlFrame);
+  ws.on('pong', onControlFrame);
   let outboundTokenHash: string | undefined;
   let signing = false;
   let pendingAttachments = 0;
@@ -326,6 +368,7 @@ function handleConnection(ws: WebSocket, _req: IncomingMessage, opts: ServerWsOp
   }, opts.helloTimeoutMs ?? 10_000);
 
   ws.on('message', (raw) => {
+    ingress.onMessage();
     let frame;
     try {
       frame = parseUpFrame(typeof raw === 'string' ? raw : raw.toString('utf8'));
@@ -381,6 +424,10 @@ function handleConnection(ws: WebSocket, _req: IncomingMessage, opts: ServerWsOp
         }
         agentId = frame.agentId;
         authed = true;
+        ingress.markAuthenticated();
+        // A reconnect lands on a fresh, unpaused socket; if the resident budget
+        // still has this agent paused, pause the new socket as well.
+        (opts.residentBudget ?? sharedResidentArtifactBudget()).reapplyPause(frame.agentId);
         if (opts.outboundSigner && result.registration.can_publish && frame.protocolCapabilities?.includes(OUTBOUND_CAPABILITY)) {
           outboundTokenHash = hashToken(frame.token);
           void opts.prepareOutboundRegistration?.(result.registration, outboundTokenHash).catch(() => {
@@ -905,6 +952,8 @@ function handleConnection(ws: WebSocket, _req: IncomingMessage, opts: ServerWsOp
   }
 
   ws.on('close', (code: number, reason: Buffer) => {
+    ingress.dispose();
+    transport.off('data', onTransportData);
     clearTimeout(helloTimeout);
     observedCloseCode = code;
     if (agentId) {

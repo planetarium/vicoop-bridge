@@ -1,3 +1,4 @@
+import { applyTcpReceiveBufferCap } from './tcp-tuning.js';
 import { configuredManagedFiles } from './managed-files.js';
 import { loadRegistrationSigner } from './registration-signing.js';
 import { loadOutboundSigner, type PublicationAuthority } from './outbound-signature.js';
@@ -108,6 +109,7 @@ export async function configuredPublicationAuthority(
 }
 
 export async function startServer(opts: ServerOptions) {
+  applyTcpReceiveBufferCap();
   const outboundSigner = await configuredPublicationAuthority(opts.db, opts.publicUrl);
   await opts.db.begin(tx => migrateOperationRegistry(tx, process.env.VICOOP_OPERATIONS));
   // Before the listener exists: nothing this process could own has been

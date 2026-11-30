@@ -20,6 +20,8 @@ import { Registry, type TaskSink } from './registry.js';
 import { hashToken } from './token.js';
 import { attachWsServer } from './ws.js';
 import type { Sql } from './db.js';
+import { IngressAssemblyBudget } from './ingress-assembly-budget.js';
+import { ResidentArtifactBudget } from './artifact-resident-budget.js';
 
 async function listen(server: Server): Promise<number> {
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -1673,6 +1675,99 @@ test('a replayed frame for an unknown execution gets one task.cancel, only for t
   } finally {
     owner.ws.close();
     foreign.ws.close();
+    await closeServer(server);
+  }
+});
+
+test('a hello larger than the pre-auth ingress cap is cut off before it is assembled', async () => {
+  const registry = new Registry();
+  const server = createServer();
+  const ingressBudget = new IngressAssemblyBudget({ processCapBytes: 64 * 1024 * 1024, preAuthCapBytes: 16 * 1024 });
+  attachWsServer(server, { db: mockSql(), registry, ingressBudget });
+  const port = await listen(server);
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/connect`);
+  try {
+    await once(ws, 'open');
+    const closed = once(ws, 'close');
+    ws.send(encodeFrame({
+      type: 'hello', version: PROTOCOL_VERSION, agentId: 'agent-1', token: 'token',
+      agentCard: { name: 'x'.repeat(2 * 1024 * 1024), version: '1' },
+    } as never));
+    const [code] = await withTimeout(closed, 2_000, 'the oversized hello to be cut off');
+    assert.equal(code, 1006, 'terminated, not answered');
+    assert.equal(registry.getAgent('agent-1'), undefined);
+    assert.equal(ingressBudget.stats().evictions, 1);
+    assert.equal(ingressBudget.stats().connections, 0);
+  } finally {
+    ws.terminate();
+    await closeServer(server);
+  }
+});
+
+test('an authenticated connection is released from ingress tracking on close and may send large frames', async () => {
+  const registry = new Registry();
+  const server = createServer();
+  const ingressBudget = new IngressAssemblyBudget({ processCapBytes: 64 * 1024 * 1024, preAuthCapBytes: 16 * 1024 });
+  attachWsServer(server, { db: mockSql(), registry, ingressBudget });
+  const port = await listen(server);
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/connect`);
+  try {
+    await once(ws, 'open');
+    ws.send(encodeFrame({
+      type: 'hello', version: PROTOCOL_VERSION, agentId: 'agent-1', token: 'token',
+      agentCard: { name: 'agent', version: '1' },
+    } as never));
+    await waitForAgent(registry, 'agent-1');
+    const sink = makeSink();
+    registry.bindTask({ taskId: 'big-1', contextId: 'ctx', agentId: 'agent-1', sink } as never);
+    ws.send(encodeFrame({
+      type: 'task.artifact', taskId: 'big-1',
+      artifact: { artifactId: 'a', parts: [{ kind: 'text', text: 'y'.repeat(1024 * 1024) }] },
+    } as never));
+    const deadline = Date.now() + 2_000;
+    while (sink.artifacts.length === 0) {
+      assert.ok(Date.now() < deadline, 'timed out waiting for the artifact');
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.equal(ingressBudget.stats().evictions, 0);
+    assert.equal(ingressBudget.pendingBytes, 0, 'nothing pending once the message completed');
+    const closed = once(ws, 'close');
+    ws.close();
+    await closed;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(ingressBudget.stats().connections, 0);
+  } finally {
+    ws.terminate();
+    await closeServer(server);
+  }
+});
+
+test('a reconnecting agent that the resident budget still has paused gets its new socket paused', async () => {
+  const registry = new Registry();
+  const server = createServer();
+  const residentBudget = new ResidentArtifactBudget({
+    processCapBytes: 1000, perAgentCapBytes: 400, resumeFraction: 0.5, pauseDeadlineMs: 0,
+  });
+  let pauses = 0;
+  const residency = residentBudget.registerTask({
+    agentId: 'agent-1', taskId: 't1', onShed: () => {},
+    intake: { pause: () => { pauses++; }, resume: () => {} },
+  });
+  residency.charge(500);
+  assert.equal(pauses, 1);
+  attachWsServer(server, { db: mockSql(), registry, residentBudget });
+  const port = await listen(server);
+  const ws = new WebSocket(`ws://127.0.0.1:${port}/connect`);
+  try {
+    await once(ws, 'open');
+    ws.send(encodeFrame({
+      type: 'hello', version: PROTOCOL_VERSION, agentId: 'agent-1', token: 'token',
+      agentCard: { name: 'agent', version: '1' },
+    } as never));
+    await waitForAgent(registry, 'agent-1');
+    assert.equal(pauses, 2, 'the pause was re-applied for the new socket');
+  } finally {
+    ws.terminate();
     await closeServer(server);
   }
 });
