@@ -6,17 +6,18 @@ import { createServer } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import { AttachmentStore } from '../src/attachment-store.js';
 import { SIWE_BEARER_AUTH_EXTENSION_URI } from '@vicoop-bridge/protocol';
+import { managedDelivery } from '../../client/src/managed-files.js';
 import { Client } from '../../client/src/client.js';
 import { createCallerFileDelivery, CallerFileDeliveryConfig } from '../../client/src/caller-file-delivery.js';
 import { issueSessionToken } from '../src/auth/caller-token.js';
 import { createDb, ensureSchema } from '../src/db.js';
 import { createHttpApp } from '../src/http.js';
 import { Registry } from '../src/registry.js';
-import { ManagedFiles } from '../src/managed-files.js';
+import { attachmentLifetime, ManagedFiles } from '../src/managed-files.js';
 import { attachWsServer } from '../src/ws.js';
 import { hashToken } from '../src/token.js';
 
-assert.ok(process.env.DATABASE_URL && process.env.VICOOP_ATTACHMENT_ENDPOINT, 'Set disposable DB and S3 endpoint');
+assert.ok(process.env.DATABASE_URL, 'Set disposable DATABASE_URL');
 const db = createDb(process.env.DATABASE_URL);
 const store = AttachmentStore.configured(process.env);
 assert.ok(store, 'Set disposable bucket and storage credentials');
@@ -48,7 +49,15 @@ try {
     backend: { name: 'file-smoke', async handle(task, emit, signal) {
       for (const p of task.message.parts) {
         if (p.kind !== 'file') continue;
-        assert.deepEqual(Buffer.from(await (await networkFetch(p.file.uri!)).arrayBuffer()), input);
+        // Model a delayed worker whose dispatch URL expired in the queue.
+        assert.equal((await networkFetch(p.file.uri!)).status, 200);
+        const readInput = managedDelivery.getStore()!.readInput!;
+        await assert.rejects(readInput(task.message.parts.length, signal));
+        await delay(10_000);
+        assert.equal((await networkFetch(p.file.uri!)).status, 403);
+        attachmentLifetime.download = 300;
+        const fresh = await readInput(task.message.parts.indexOf(p), signal);
+        assert.deepEqual(Buffer.from(await (await networkFetch(fresh)).arrayBuffer()), input);
       }
       const local = createCallerFileDelivery('test', task.taskId, emit, signal,
         CallerFileDeliveryConfig.parse({ allowedRoots: ['/workspace/output'] }),
@@ -68,7 +77,7 @@ try {
     const send = socket.send.bind(socket);
     socket.send = function(raw, ...args) {
       const frame = JSON.parse(String(raw));
-      if (frame.type === 'attachment.result' && frame.result && !frame.result.uploadUrl) {
+      if (frame.type === 'attachment.result' && frame.result && !frame.result.uploadUrl && !frame.result.downloadUrl) {
         confirmationCount++;
         if (loseConfirmation) { loseConfirmation = false; return; }
       }
@@ -111,6 +120,7 @@ try {
   const message = { messageId: randomUUID(), role: 'user', parts: [{ kind: 'file', file: { uri, mimeType: 'image/png' } }] };
   const rpc = async (v1: boolean, caller: number, method: string, params: unknown) => app.request(route + (v1 ? '/v1' : ''), {
     method: 'POST', headers: headers(caller), body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) });
+  attachmentLifetime.download = 6;
   const events = (await (await rpc(false, 0, 'message/stream', { message })).text()).split('\n')
     .filter(line => line.startsWith('data:')).map(line => JSON.parse(line.slice(5)).result);
   const artifacts = events.filter(e => e.artifact);
@@ -124,9 +134,9 @@ try {
   }
   await verify(artifacts[0].artifact.parts[0].file.uri);
   const [outputRow] = await db`SELECT id FROM bridge_private.attachments WHERE task_id=${task} AND execution_id IS NOT NULL`;
-  const expiringUrl = store.download(outputRow.id, 1);
+  const expiringUrl = store.download(outputRow.id, 6);
   await verify(expiringUrl);
-  await delay(2100);
+  await delay(10_000);
   assert.equal((await networkFetch(expiringUrl)).status, 403);
   for (const v1 of [false, true]) {
     const get = await (await rpc(v1, 0, v1 ? 'GetTask' : 'tasks/get', { id: task })).json();

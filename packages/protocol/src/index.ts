@@ -612,6 +612,7 @@ export const UpFrame = z.discriminatedUnion('type', [
     task: z.string().min(1).max(256), executionId: z.string().min(1).max(128),
     operation: z.discriminatedUnion('kind', [
       UploadDescriptor.extend({ kind: z.literal('reserve') }),
+      z.object({ kind: z.literal('readInput'), index: z.number().int().nonnegative() }),
       z.object({ kind: z.literal('confirm'), id: z.string().uuid() }),
     ]),
   }),
@@ -690,7 +691,7 @@ export const DownFrame = z.discriminatedUnion('type', [
   HelloAckFrame,
   z.object({
     type: z.literal('attachment.result'), requestId: z.string().uuid(),
-    result: z.object({ id: z.string().uuid(), uploadUrl: z.string().optional(), headers: z.record(z.string()).optional() }).nullable(),
+    result: z.object({ id: z.string().uuid(), uploadUrl: z.string().optional(), downloadUrl: z.string().optional(), headers: z.record(z.string()).optional() }).nullable(),
   }),
   OutboundResultFrame,
   ApprovalResolveFrame,

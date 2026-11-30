@@ -1,4 +1,4 @@
-import { managedDeliveryActive } from './managed-files.js';
+import { managedDelivery } from './managed-files.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { posix } from 'node:path';
@@ -79,7 +79,7 @@ const requestSchema = z.object({
 export function createCallerFileDelivery(container: string, taskId: string, emit: Emit,
   signal: AbortSignal, config: CallerFileDeliveryOptions, run: AsyncDockerRun = runDockerCommand,
   onCleanupUnconfirmed?: () => void) {
-  const managed = managedDeliveryActive.getStore();
+  const managed = managedDelivery.getStore();
   let total = 0, files = 0;
   let tail = Promise.resolve();
   let cleanupConfirmed = true;

@@ -1,3 +1,4 @@
+import { managedDelivery } from './managed-files.js';
 import { cancelRuntime, cancellationSource, observeCancellation } from './runtime-cancellation.js';
 import { callerFailureDiagnostic } from './caller-runtime-diagnostics.js';
 import { CallerExecutionScheduler, CallerQueueFullError } from './caller-execution-scheduler.js';
@@ -197,10 +198,12 @@ export class CallerScopedBackend implements Backend {
     if (!task.managedInputIndices?.length) return task;
     const parts = task.message.parts.slice();
     try {
+      const readInput = managedDelivery.getStore()?.readInput;
+      if (!readInput) throw new Error('Missing managed input reader');
       for (const index of task.managedInputIndices) {
         const part = parts[index];
         if (part?.kind !== 'file' || !part.file.uri) throw new Error('Invalid managed input');
-        const file = await fetchUriToBytes(part.file.uri, part.file.mimeType, undefined, signal);
+        const file = await fetchUriToBytes(await readInput(index, signal), part.file.mimeType, undefined, signal);
         parts[index] = { kind: 'file', file: { ...file, name: part.file.name } };
       }
     } catch {

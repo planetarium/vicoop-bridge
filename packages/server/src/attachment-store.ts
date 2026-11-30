@@ -11,13 +11,16 @@ export class AttachmentStore {
   ) {}
 
   static configured(env: NodeJS.ProcessEnv) {
-    const bucket = env.VICOOP_ATTACHMENT_BUCKET;
-    if (!bucket) return undefined;
-    const endpoint = env.VICOOP_ATTACHMENT_ENDPOINT;
-    const accessKeyId = env.VICOOP_ATTACHMENT_ACCESS_KEY;
-    const secretAccessKey = env.VICOOP_ATTACHMENT_SECRET_KEY;
-    if (!endpoint || !accessKeyId || !secretAccessKey)
-      throw new Error('Set VICOOP_ATTACHMENT_ENDPOINT, VICOOP_ATTACHMENT_ACCESS_KEY and VICOOP_ATTACHMENT_SECRET_KEY for managed attachments');
+    const flyTigris = env.VICOOP_ATTACHMENT_PROVIDER === 'tigris';
+    const bucket = flyTigris ? env.BUCKET_NAME : env.VICOOP_ATTACHMENT_BUCKET;
+    if (!bucket && !flyTigris) return undefined;
+    const endpoint = flyTigris ? env.AWS_ENDPOINT_URL_S3 : env.VICOOP_ATTACHMENT_ENDPOINT;
+    const accessKeyId = flyTigris ? env.AWS_ACCESS_KEY_ID : env.VICOOP_ATTACHMENT_ACCESS_KEY;
+    const secretAccessKey = flyTigris ? env.AWS_SECRET_ACCESS_KEY : env.VICOOP_ATTACHMENT_SECRET_KEY;
+    const region = flyTigris ? env.AWS_REGION || 'auto' : env.VICOOP_ATTACHMENT_REGION || 'us-east-1';
+    if (!bucket || !endpoint || !accessKeyId || !secretAccessKey)
+      throw new Error(flyTigris ? 'Missing Fly Tigris bucket, endpoint or access keys' :
+        'Set VICOOP_ATTACHMENT_ENDPOINT, VICOOP_ATTACHMENT_ACCESS_KEY and VICOOP_ATTACHMENT_SECRET_KEY for managed attachments');
     const url = new URL(endpoint);
     const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
     if (url.username || url.password || url.search || url.hash ||
@@ -25,7 +28,7 @@ export class AttachmentStore {
       throw new Error('Use an HTTPS attachment endpoint or an HTTP loopback endpoint for local testing');
     if (!/^[a-z0-9][a-z0-9.-]*[a-z0-9]$/.test(bucket))
       throw new Error('Expected a path-style bucket name in VICOOP_ATTACHMENT_BUCKET');
-    return new AttachmentStore(url, bucket, env.VICOOP_ATTACHMENT_REGION || 'us-east-1', { accessKeyId, secretAccessKey });
+    return new AttachmentStore(url, bucket, region, { accessKeyId, secretAccessKey });
   }
 
   private sign(method: string, id: string, expires: number, headers: Record<string, string> = {}) {

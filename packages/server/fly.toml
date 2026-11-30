@@ -7,6 +7,9 @@ primary_region = "nrt"
   [build.args]
     VITE_WALLETCONNECT_PROJECT_ID = "e2ead043530cfc0d06ef42a09b97ebe2"
 
+[deploy]
+  release_command = "pnpm --filter @vicoop-bridge/server run check:attachment-store"
+
 [[files]]
   guest_path = "/root/vicoop-publication-wrapping.key"
   secret_name = "VICOOP_OUTBOUND_WRAPPING_KEY_B64"

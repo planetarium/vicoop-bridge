@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { AttachmentStore } from './attachment-store.js';
 import { MANAGED_FILE_PREFIX, type UploadDescriptor } from '@vicoop-bridge/protocol';
-import type { Sql, SqlExecutor } from './db.js';
+import type { Sql } from './db.js';
 import type { TaskBinding, ClientConnection } from './registry.js';
 
 export const attachmentLifetime = { upload: 300, download: 300, unclaimed: 3600, retained: 30 * 86400 };
@@ -53,33 +53,40 @@ export class ManagedFiles {
     return { id, ...this.store.upload(id, file, attachmentLifetime.upload) };
   }
 
-  // A confirmed input can be retried within its original task. Serialize its
-  // first claim so concurrent sends cannot both acquire the same reservation.
   async claimInputs(ids: string[], scope: AttachmentScope, task: string) {
-    return this.db.begin(async tx => {
-      const urls = new Map<string, string>();
-      // The same caller may submit overlapping sets concurrently. Acquire row
-      // locks in stable order and commit all input claims together.
-      for (const id of [...new Set(ids)].sort()) {
-        await this.confirm(id, scope, task, undefined, tx);
-        urls.set(id, this.signDownload(id));
-      }
-      return urls;
-    });
+    await this.confirmObjects(ids, scope, task);
+    return new Map(ids.map(id => [id, this.signDownload(id)]));
   }
 
-  async confirm(id: string, scope: AttachmentScope, task: string, execution?: string, db: SqlExecutor = this.db) {
-    const match = db`id=${id} AND agent=${scope.agent} AND registration=${scope.registration}
+  async confirm(id: string, scope: AttachmentScope, task: string, execution: string) {
+    await this.confirmObjects([id], scope, task, execution);
+  }
+
+  private async confirmObjects(ids: string[], scope: AttachmentScope, task: string, execution?: string) {
+    const db = this.db;
+    const keys = [...new Set(ids)].sort();
+    const match = db`agent=${scope.agent} AND registration=${scope.registration}
       AND caller_scope=${scope.caller} AND (task_id IS NULL OR task_id=${task})
       AND execution_id IS NOT DISTINCT FROM ${execution ?? null} AND expires_at > clock_timestamp()`;
-    const [row] = await db`SELECT size_bytes, sha256, confirmed FROM bridge_private.attachments WHERE ${match}`;
-    if (!row) throw new AttachmentError();
-    if (row.confirmed) return;
-    const matches = await this.store.matches(id, Number(row.size_bytes), row.sha256).catch(() => false);
-    if (!matches) throw new AttachmentError();
-    const updated = await db`UPDATE bridge_private.attachments SET confirmed=true, task_id=${task},
-      expires_at=now() + ${attachmentLifetime.retained} * interval '1 second' WHERE ${match} RETURNING id`;
-    if (!updated.length) throw new AttachmentError();
+    const rows = await db`SELECT id, size_bytes, sha256, confirmed FROM bridge_private.attachments
+      WHERE id = ANY(${keys}::uuid[]) AND ${match}`;
+    if (rows.length !== keys.length) throw new AttachmentError();
+    // A signed PUT is create-only. Inspect immutable objects without holding a DB connection.
+    for (const row of rows) {
+      if (row.confirmed) continue;
+      const matches = await this.store.matches(row.id, Number(row.size_bytes), row.sha256).catch(() => false);
+      if (!matches) throw new AttachmentError();
+    }
+    await db.begin(async tx => {
+      // Recheck scope and expiry under lock. Stable order prevents overlapping
+      // input sets from deadlocking. A failed claim rolls back the entire set.
+      for (const id of keys) {
+        const updated = await tx`UPDATE bridge_private.attachments SET task_id=${task},
+          expires_at=CASE WHEN confirmed THEN expires_at ELSE now() + ${attachmentLifetime.retained} * interval '1 second' END,
+          confirmed=true WHERE id=${id} AND ${match} RETURNING id`;
+        if (!updated.length) throw new AttachmentError();
+      }
+    });
   }
 
   async download(id: string, scope: AttachmentScope, task: string) {

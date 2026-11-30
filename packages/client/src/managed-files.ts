@@ -6,14 +6,15 @@ import { MANAGED_FILE_PREFIX, type DownFrame, type Part, type UpFrame } from '@v
 type Request = Extract<UpFrame, { type: 'attachment.request' }>;
 type Reply = Extract<DownFrame, { type: 'attachment.result' }>;
 export type UploadFile = (bytes: Buffer, mediaType: string, signal?: AbortSignal) => Promise<string>;
-export const managedDeliveryActive = new AsyncLocalStorage<boolean>();
+export type ReadManagedInput = (index: number, signal: AbortSignal) => Promise<string>;
+export const managedDelivery = new AsyncLocalStorage<{ readInput?: ReadManagedInput }>();
 
 export class AttachmentRequests {
   private pending = new Map<string, (reply: Reply['result']) => void>();
 
   receive(frame: Reply) { this.pending.get(frame.requestId)?.(frame.result); }
 
-  createUploader(task: string, executionId: string, signal: AbortSignal, send: (request: Request) => void): UploadFile {
+  forExecution(task: string, executionId: string, signal: AbortSignal, send: (request: Request) => void) {
     const request = (operation: Request['operation'], deadline: AbortSignal) => {
       deadline.throwIfAborted();
       const requestId = randomUUID();
@@ -31,7 +32,13 @@ export class AttachmentRequests {
         catch { finish(null); }
       });
     };
-    return async (bytes, mediaType, fileSignal) => {
+    const readInput: ReadManagedInput = async (index, readSignal) => {
+      const deadline = AbortSignal.any([signal, readSignal, AbortSignal.timeout(10_000)]);
+      const { downloadUrl } = await request({ kind: 'readInput', index }, deadline);
+      if (!downloadUrl) throw new Error('Missing attachment download target');
+      return downloadUrl;
+    };
+    const upload: UploadFile = async (bytes, mediaType, fileSignal) => {
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(120_000), ...(fileSignal ? [fileSignal] : [])]);
       const sha256 = createHash('sha256').update(bytes).digest('hex');
       const step = () => AbortSignal.any([deadline, AbortSignal.timeout(5_000)]);
@@ -56,6 +63,7 @@ export class AttachmentRequests {
       }
       return MANAGED_FILE_PREFIX + id;
     };
+    return { readInput, upload };
   }
 }
 

@@ -594,6 +594,7 @@ export class WSForwardingExecutor extends AgentExecutor {
             !capabilities?.includes(MANAGED_FILES_CAPABILITY)) throw new AttachmentError();
         const scope = attachmentScope(admittedConnection, binding);
         const urls = await this.attachments.claimInputs(managed.map(part => part.id), scope, taskId);
+        binding.managedInputs = new Map(managed.map(({ index, id }) => [index, id]));
         for (const { id, index, file } of managed) {
           wireParts[index] = { kind: 'file', file: { name: file.name, mimeType: file.mimeType, uri: urls.get(id)! } };
         }

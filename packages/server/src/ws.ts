@@ -22,6 +22,7 @@ import {
   supportsExecutionScopeV1,
   type TaskStatus as WireTaskStatus,
   type Message as WireMessage,
+  type DownFrame,
   type UpFrame,
 } from '@vicoop-bridge/protocol';
 import type { Message, TaskStatus } from '@a2x/sdk';
@@ -433,7 +434,7 @@ function handleConnection(ws: WebSocket, _req: IncomingMessage, opts: ServerWsOp
         const files = opts.attachments;
         const conn = agentId && opts.registry.getAgent(agentId);
         const binding = ownedBinding(frame.task);
-        const reply = (result: { id: string; uploadUrl?: string } | null) => {
+        const reply = (result: Extract<DownFrame, { type: 'attachment.result' }>['result']) => {
           if (ws.readyState === ws.OPEN) ws.send(encodeFrame({ type: 'attachment.result', requestId: frame.requestId, result }));
         };
         if (!files || !conn || conn.ws !== ws || !conn.protocolCapabilities?.includes(MANAGED_FILES_CAPABILITY)
@@ -446,12 +447,17 @@ function handleConnection(ws: WebSocket, _req: IncomingMessage, opts: ServerWsOp
         opts.registry.resumeBinding(binding.taskId, conn.agentId);
         pendingAttachments++;
         const op = frame.operation;
-        const result = op.kind === 'reserve'
-          ? files.reserve(scope, op, { task: frame.task, execution: frame.executionId })
-          : files.confirm(op.id, scope, frame.task, frame.executionId).then(() => {
-            (binding.confirmedAttachments ??= new Set()).add(MANAGED_FILE_PREFIX + op.id);
-            return { id: op.id };
-          });
+        const result = (async () => {
+          if (op.kind === 'reserve') return files.reserve(scope, op, { task: frame.task, execution: frame.executionId });
+          if (op.kind === 'readInput') {
+            const id = binding.managedInputs?.get(op.index);
+            const downloadUrl = id && await files.download(id, scope, frame.task);
+            return id && downloadUrl ? { id, downloadUrl } : null;
+          }
+          await files.confirm(op.id, scope, frame.task, frame.executionId);
+          (binding.confirmedAttachments ??= new Set()).add(MANAGED_FILE_PREFIX + op.id);
+          return { id: op.id };
+        })();
         void result.then(value => reply(opts.registry.getAgent(conn.agentId)?.ws === ws &&
           opts.registry.getBinding(frame.task) === binding ? value : null))
           .catch(() => reply(null)).finally(() => { pendingAttachments--; });

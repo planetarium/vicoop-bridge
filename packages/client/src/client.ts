@@ -1,5 +1,5 @@
 import { MANAGED_FILES_CAPABILITY } from '@vicoop-bridge/protocol';
-import { managedDeliveryActive, AttachmentDelivery, AttachmentRequests, type UploadFile } from './managed-files.js';
+import { managedDelivery, AttachmentDelivery, AttachmentRequests, type UploadFile, type ReadManagedInput } from './managed-files.js';
 import { buildHeartbeatStatusFrame, HEARTBEAT_INTERVAL_MS } from './backends/heartbeat.js';
 import { cancelRuntime } from './runtime-cancellation.js';
 import { randomUUID } from 'node:crypto';
@@ -1077,7 +1077,7 @@ export class Client {
     try {
       const approvalEmit = (f: UpFrame) => { if (!run.suppressed) this.sendTaskFrame(run, f as TaskUpFrame); };
       const transfer = this.attachmentsReady && frame.executionId
-        ? this.attachments.createUploader(frame.taskId, frame.executionId, controller.signal, request => {
+        ? this.attachments.forExecution(frame.taskId, frame.executionId, controller.signal, request => {
           if (!this.attachmentsReady || this.ws?.readyState !== WebSocket.OPEN || run.suppressed)
             throw new Error('Bridge disconnected');
           this.ws.send(encodeFrame(request));
@@ -1089,12 +1089,12 @@ export class Client {
         };
         run.uploadHeartbeat = heartbeat;
         const timer = setInterval(heartbeat, HEARTBEAT_INTERVAL_MS);
-        try { return await transfer(bytes, mediaType, signal); }
+        try { return await transfer.upload(bytes, mediaType, signal); }
         finally { clearInterval(timer); run.uploadHeartbeat = undefined; }
       });
       await this.approvals.run(frame, controller.signal, this.approvalsReady, approvalEmit, () => processTask(frame, controller.signal, {
         backend: this.opts.backend,
-        upload,
+        upload, readInput: transfer?.readInput,
         send: approvalEmit,
         logger: this.logger,
       }));
@@ -1115,6 +1115,7 @@ function isHeartbeatStatusFrame(metadata: unknown): boolean {
 }
 
 export interface ProcessTaskDeps {
+  readInput?: ReadManagedInput;
   upload?: UploadFile;
   backend: Backend;
   // Wire send. Receives every frame the backend emits, plus a fallback
@@ -1191,7 +1192,7 @@ export async function processTask(
     if (deps.upload) {
       const delivery = new AttachmentDelivery(frame.taskId, deps.upload, emit, signal);
       try {
-        await managedDeliveryActive.run(true, () => deps.backend.handle(frame, f => delivery.send(f), signal));
+        await managedDelivery.run({ readInput: deps.readInput }, () => deps.backend.handle(frame, f => delivery.send(f), signal));
       } finally {
         await delivery.settle();
       }

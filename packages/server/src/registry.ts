@@ -54,6 +54,7 @@ export interface TaskSink {
 
 export interface TaskBinding {
   attachmentRegistration?: string;
+  managedInputs?: Map<number, string>;
   confirmedAttachments?: Set<string>;
   agentId: string;
   taskId: string;
