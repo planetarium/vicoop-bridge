@@ -1,5 +1,11 @@
 # @vicoop-bridge/client
 
+## 0.55.0
+
+### Minor Changes
+
+- f93e300: Support direct uploads to bridge-managed storage for file artifacts and retrieve managed input attachments. Host Codex agents can also read HTTPS image references.
+
 ## 0.54.1
 
 ### Patch Changes
