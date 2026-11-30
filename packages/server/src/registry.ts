@@ -53,6 +53,8 @@ export interface TaskSink {
 }
 
 export interface TaskBinding {
+  attachmentRegistration?: string;
+  confirmedAttachments?: Set<string>;
   agentId: string;
   taskId: string;
   // Unique to one dispatch/turn. A2A deliberately reuses taskId for

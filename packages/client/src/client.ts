@@ -1,3 +1,6 @@
+import { MANAGED_FILES_CAPABILITY } from '@vicoop-bridge/protocol';
+import { managedDeliveryActive, AttachmentDelivery, AttachmentRequests, type UploadFile } from './managed-files.js';
+import { fetchUriToBytes } from './backends/fetch-uri-file.js';
 import { cancelRuntime } from './runtime-cancellation.js';
 import { randomUUID } from 'node:crypto';
 import { OUTBOUND_CAPABILITY, type OutboundRequest, type OutboundHeaders } from '@vicoop-bridge/protocol';
@@ -188,6 +191,8 @@ export class Client {
     this.logger = createLogger(opts.logLevel, opts.logSink);
   }
 
+  private attachments = new AttachmentRequests();
+  private attachmentsReady = false;
   private outboundReady = false;
   private pendingSignature?: { id: string; finish: (headers: OutboundHeaders | null) => void };
 
@@ -366,6 +371,7 @@ export class Client {
   private connect(): void {
     if (this.stopped) return;
     this.replayReady = false;
+    this.attachmentsReady = false;
     this.callerScopeReady = false;
     this.federatedScopeReady = false;
     this.negotiatedMaxFrameBytes = null;
@@ -402,6 +408,7 @@ export class Client {
             token: this.opts.token,
             protocolCapabilities: [
               ...(this.opts.outboundSigning ? [OUTBOUND_CAPABILITY] : []),
+              MANAGED_FILES_CAPABILITY,
               CALLER_CONTEXT_V2_CAPABILITY,
               CALLER_CONTEXT_V1_CAPABILITY,
               TASK_REPLAY_CAPABILITY,
@@ -455,10 +462,14 @@ export class Client {
         case 'approval.resolve':
           if (this.approvalsReady) this.approvals.resolve(frame);
           break;
+        case 'attachment.result':
+          this.attachments.receive(frame);
+          break;
         case 'outbound.result':
           if (this.pendingSignature?.id === frame.requestId) this.pendingSignature.finish(frame.headers);
           break;
         case 'hello.ack':
+          this.attachmentsReady = frame.protocolCapabilities.includes(MANAGED_FILES_CAPABILITY);
           this.outboundReady = !!this.opts.outboundSigning && frame.protocolCapabilities.includes(OUTBOUND_CAPABILITY);
           this.approvalsReady = frame.protocolCapabilities.includes(REMOTE_APPROVAL_CAPABILITY);
           this.federatedScopeReady = frame.protocolCapabilities.includes(FEDERATED_EXECUTION_SCOPE_V1_CAPABILITY);
@@ -1046,8 +1057,7 @@ export class Client {
   private approvals = new RemoteApprovalBroker();
   private approvalsReady = false;
 
-  private async runTask(frame: import('@vicoop-bridge/protocol').DownFrame): Promise<void> {
-    if (frame.type !== 'task.assign') return;
+  private async runTask(frame: TaskAssignFrame): Promise<void> {
     const previous = this.inflight.get(frame.taskId);
     if (previous) {
       previous.suppressed = true;
@@ -1064,15 +1074,33 @@ export class Client {
     this.inflight.set(frame.taskId, run);
     try {
       const approvalEmit = (f: UpFrame) => { if (!run.suppressed) this.sendTaskFrame(run, f as TaskUpFrame); };
+      const upload = this.attachmentsReady && frame.executionId
+        ? this.attachments.createUploader(frame.taskId, frame.executionId, controller.signal, request => {
+          if (!this.attachmentsReady || this.ws?.readyState !== WebSocket.OPEN || run.suppressed)
+            throw new Error('Bridge disconnected');
+          this.ws.send(encodeFrame(request));
+        }) : undefined;
+      // Caller containers disable general URI fetching. Only the server can
+      // mark input indices after checking ownership and issuing a read URL.
+      if (frame.managedInputIndices?.length && this.opts.backend.requiresCallerScope) {
+        try {
+          const parts = frame.message.parts.slice();
+          for (const index of frame.managedInputIndices) {
+            const part = parts[index];
+            if (part?.kind !== 'file' || !part.file.uri) throw new Error('Invalid managed input');
+            const file = await fetchUriToBytes(part.file.uri, part.file.mimeType, undefined, controller.signal);
+            parts[index] = { kind: 'file', file: { ...file, name: part.file.name } };
+          }
+          frame = { ...frame, message: { ...frame.message, parts } };
+        } catch {
+          approvalEmit({ type: 'task.fail', taskId: frame.taskId, error: { code: 'invalid_attachment', message: 'Could not read managed input' } });
+          return;
+        }
+      }
       await this.approvals.run(frame, controller.signal, this.approvalsReady, approvalEmit, () => processTask(frame, controller.signal, {
         backend: this.opts.backend,
-        // A suppressed run is over as far as the bridge is concerned; anything
-        // still trickling out of the backend must not reach a taskId that may
-        // now belong to someone else.
-        send: (f) => {
-          if (run.suppressed) return;
-          this.sendTaskFrame(run, f as TaskUpFrame);
-        },
+        upload,
+        send: approvalEmit,
         logger: this.logger,
       }));
     } finally {
@@ -1092,6 +1120,7 @@ function isHeartbeatStatusFrame(metadata: unknown): boolean {
 }
 
 export interface ProcessTaskDeps {
+  upload?: UploadFile;
   backend: Backend;
   // Wire send. Receives every frame the backend emits, plus a fallback
   // task.fail emitted by `processTask` itself when the backend throws
@@ -1164,7 +1193,16 @@ export async function processTask(
   const backendTok = safeToken(deps.backend.name);
   deps.logger.info(`backend.start taskId=${taskTok} backend=${backendTok}`);
   try {
-    await deps.backend.handle(frame, emit, signal);
+    if (deps.upload) {
+      const delivery = new AttachmentDelivery(frame.taskId, deps.upload, emit, signal);
+      try {
+        await managedDeliveryActive.run(true, () => deps.backend.handle(frame, f => delivery.send(f), signal));
+      } finally {
+        await delivery.settle();
+      }
+    } else {
+      await deps.backend.handle(frame, emit, signal);
+    }
     const elapsedMs = Date.now() - startedAt;
     const terminal = state.terminal;
     if (terminal === null) {

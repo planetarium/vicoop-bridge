@@ -1,3 +1,5 @@
+import { MANAGED_FILES_CAPABILITY, MANAGED_FILE_PREFIX } from '@vicoop-bridge/protocol';
+import { attachmentScope, type ManagedFiles } from './managed-files.js';
 import { OUTBOUND_CAPABILITY } from '@vicoop-bridge/protocol';
 import type { PublicationAuthority } from './outbound-signature.js';
 import { operationGrantIsActive } from './operation-callers.js';
@@ -92,6 +94,7 @@ const MAX_UNKNOWN_EXECUTIONS_PER_CONNECTION = 1024;
 const MAX_LOOKUP_TASK_ID_LENGTH = 256;
 
 export interface ServerWsOptions {
+  attachments?: ManagedFiles;
   db: Sql;
   registry: Registry;
   outboundSigner?: PublicationAuthority['signRequest'];
@@ -270,6 +273,7 @@ function handleConnection(ws: WebSocket, _req: IncomingMessage, opts: ServerWsOp
   let agentId: string | null = null;
   let outboundTokenHash: string | undefined;
   let signing = false;
+  let pendingAttachments = 0;
   let authed = false;
   let helloProcessing = false;
   // Authentication can finish after the close handler. Preserve the code even
@@ -389,6 +393,7 @@ function handleConnection(ws: WebSocket, _req: IncomingMessage, opts: ServerWsOp
               type: 'hello.ack',
               protocolCapabilities: [
                 TASK_REPLAY_CAPABILITY,
+                ...(opts.attachments && frame.protocolCapabilities?.includes(MANAGED_FILES_CAPABILITY) ? [MANAGED_FILES_CAPABILITY] : []),
                 ...(outboundTokenHash ? [OUTBOUND_CAPABILITY] : []),
                 ...(frame.protocolCapabilities?.includes(REMOTE_APPROVAL_CAPABILITY) ? [REMOTE_APPROVAL_CAPABILITY] : []),
                 ...(frame.protocolCapabilities?.includes(CALLER_CONTEXT_V2_CAPABILITY) ? [CALLER_CONTEXT_V2_CAPABILITY] : []),
@@ -424,6 +429,33 @@ function handleConnection(ws: WebSocket, _req: IncomingMessage, opts: ServerWsOp
 
   function processAuthedFrame(frame: UpFrame): void {
     switch (frame.type) {
+      case 'attachment.request': {
+        const files = opts.attachments;
+        const conn = agentId && opts.registry.getAgent(agentId);
+        const binding = ownedBinding(frame.task);
+        const reply = (result: { id: string; uploadUrl?: string } | null) => {
+          if (ws.readyState === ws.OPEN) ws.send(encodeFrame({ type: 'attachment.result', requestId: frame.requestId, result }));
+        };
+        if (!files || !conn || conn.ws !== ws || !conn.protocolCapabilities?.includes(MANAGED_FILES_CAPABILITY)
+          || !binding || binding.executionId !== frame.executionId || pendingAttachments >= 16) {
+          reply(null);
+          return;
+        }
+        const scope = attachmentScope(conn, binding);
+        if (scope.registration !== binding.attachmentRegistration) { reply(null); return; }
+        pendingAttachments++;
+        const op = frame.operation;
+        const result = op.kind === 'reserve'
+          ? files.reserve(scope, op, { task: frame.task, execution: frame.executionId })
+          : files.confirm(op.id, scope, frame.task, frame.executionId).then(() => {
+            (binding.confirmedAttachments ??= new Set()).add(MANAGED_FILE_PREFIX + op.id);
+            return { id: op.id };
+          });
+        void result.then(value => reply(opts.registry.getAgent(conn.agentId)?.ws === ws &&
+          opts.registry.getBinding(frame.task) === binding ? value : null))
+          .catch(() => reply(null)).finally(() => { pendingAttachments--; });
+        break;
+      }
       case 'outbound.sign': {
         const reply = (headers: import('@vicoop-bridge/protocol').OutboundHeaders | null) => {
           if (ws.readyState === ws.OPEN) ws.send(encodeFrame({ type: 'outbound.result', requestId: frame.requestId, headers }));
@@ -851,6 +883,15 @@ function handleConnection(ws: WebSocket, _req: IncomingMessage, opts: ServerWsOp
     // Only an accepted, generation-correct, gap-free frame proves that this
     // exact binding survived the reconnect.
     if (agentId !== null) opts.registry.resumeBinding(frame.taskId, agentId);
+    const parts = frame.type === 'task.artifact' ? frame.artifact.parts :
+      frame.type === 'task.complete' || frame.type === 'task.status' ? frame.status.message?.parts : undefined;
+    if (parts?.some(part => part.kind === 'file' && part.file.uri?.startsWith(MANAGED_FILE_PREFIX) &&
+        !binding.confirmedAttachments?.has(part.file.uri))) {
+      opts.registry.failTaskBinding(binding, 'invalid_attachment', 'Attachment was not confirmed for this execution');
+      opts.registry.sendToAgent(binding.agentId, { type: 'task.cancel', trigger: 'invalid_frame',
+        taskId: binding.taskId, executionId: binding.executionId });
+      return { kind: 'handled' };
+    }
     return { kind: 'binding', binding };
   }
 

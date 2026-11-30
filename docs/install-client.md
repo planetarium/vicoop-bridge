@@ -890,7 +890,7 @@ The flag wins over config.
 `--cwd` defaults to the current working directory of the client
 process (shared with the Claude backend; scoped to whichever backend
 `--backend` selects). The v1 backend accepts text plus inline image
-`file.bytes` inputs and returns text output. `--codex-sandbox` is
+`file.bytes` or HTTPS `file.uri` inputs and returns text output. `--codex-sandbox` is
 optional and accepts `read-only`, `workspace-write`, or
 `danger-full-access`; the client passes it to Codex as
 `-c sandbox_mode="<mode>"` so the same setting applies to fresh and

@@ -1,3 +1,5 @@
+import { MANAGED_FILES_CAPABILITY } from '@vicoop-bridge/protocol';
+import { attachmentId, AttachmentError, attachmentScope, type ManagedFiles } from './managed-files.js';
 import {
   AgentExecutor,
   BaseAgent,
@@ -243,6 +245,7 @@ export class WSForwardingExecutor extends AgentExecutor {
     // the gate is then never installed and every agent is free.
     private readonly x402: X402ExecutorOptions | undefined = undefined,
     private readonly operationNamesFor?: (conn: ClientConnection, scheme: OperationCallerScheme) => string[] | Promise<string[]>,
+    private readonly attachments?: ManagedFiles,
   ) {
     super({
       runner: NOOP_RUNNER,
@@ -544,6 +547,9 @@ export class WSForwardingExecutor extends AgentExecutor {
       ...(authorizationKey !== undefined ? { authorizationKey } : {}),
       ...(requestedExtensions !== undefined ? { requestedExtensions } : {}),
     };
+    if (this.attachments && admittedConnection && capabilities?.includes(MANAGED_FILES_CAPABILITY)) {
+      binding.attachmentRegistration = attachmentScope(admittedConnection, binding).registration;
+    }
     // Publish this dispatch as the task's latest execution (docs/tool-approval-v1.md
     // dispatch marker) BEFORE binding: bindTask fails any execution it
     // supersedes, and that execution's writes must already be stale by then.
@@ -577,6 +583,22 @@ export class WSForwardingExecutor extends AgentExecutor {
       const store = this.taskStore;
       const previous = this.registry.getBinding(taskId);
       if (previous && previous.agentId !== this.agentId) return false;
+      const wireParts = partsToWire(message.parts);
+      const managed = wireParts.flatMap((part, index) => {
+        const id = part.kind === 'file' && part.file.uri ? attachmentId(part.file.uri) : undefined;
+        return id && part.kind === 'file' ? [{ id, index, file: part.file }] : [];
+      });
+      if (managed.length) {
+        if (managed.length > 16 || !principalId || !this.attachments || !admittedConnection ||
+            !capabilities?.includes(MANAGED_FILES_CAPABILITY)) throw new AttachmentError();
+        const scope = attachmentScope(admittedConnection, binding);
+        const urls = await this.attachments.claimInputs(managed.map(part => part.id), scope, taskId);
+        for (const { id, index, file } of managed) {
+          wireParts[index] = { kind: 'file', file: { name: file.name, mimeType: file.mimeType, uri: urls.get(id)! } };
+        }
+        if (admittedConnection !== this.registry.getAgent(this.agentId) || admittedConnection.ownerRevision !== admittedRevision)
+          throw new AttachmentError();
+      }
       const marker = mark && supportsExecutionMarking(store)
         ? await store.markExecution(taskId, executionId, accumulatedArtifacts) : undefined;
       if (marker && 'terminal' in marker) {
@@ -604,8 +626,9 @@ export class WSForwardingExecutor extends AgentExecutor {
       sent = this.registry.sendToAgent(this.agentId, {
         type: 'task.assign', taskId,
         ...(executionId !== undefined ? { executionId } : {}), contextId,
+        ...(managed.length ? { managedInputIndices: managed.map(part => part.index) } : {}),
         message: {
-          role: message.role, parts: partsToWire(message.parts), messageId: message.messageId,
+          role: message.role, parts: wireParts, messageId: message.messageId,
           ...(forwardMetadata !== undefined ? { metadata: forwardMetadata } : {}),
           ...(message.extensions !== undefined ? { extensions: message.extensions } : {}),
         },
@@ -637,8 +660,12 @@ export class WSForwardingExecutor extends AgentExecutor {
         rejection = { code: 'task_owner_mismatch', message: 'task ownership validation failed', suffix: 'owner-mismatch' };
       }
     } catch (err) {
-      logEvent('task_persist_error', { taskId, phase: 'execution_marker', error: String(err) });
-      rejection = { code: 'task_persist_failed', message: 'task dispatch could not be recorded', suffix: 'persist-failed' };
+      if (err instanceof AttachmentError) {
+        rejection = { code: 'invalid_attachment', message: err.message, suffix: 'invalid-attachment' };
+      } else {
+        logEvent('task_persist_error', { taskId, phase: 'execution_marker', error: String(err) });
+        rejection = { code: 'task_persist_failed', message: 'task dispatch could not be recorded', suffix: 'persist-failed' };
+      }
     }
     if (interrupted) {
       queue.end();

@@ -34,7 +34,7 @@ import {
   sumOpenAICompatUsage,
   type OpenAICompatUsage,
 } from './openai-compat-usage.js';
-import { INPUT_FILE_MAX_BYTES, INPUT_IMAGE_MIME, decodedBase64Size } from './fetch-uri-file.js';
+import { INPUT_FILE_MAX_BYTES, INPUT_IMAGE_MIME, decodedBase64Size, fetchUriToBytes, FetchUriError, type FetchUriPolicy } from './fetch-uri-file.js';
 import { createTimingRecorder } from './timing.js';
 import {
   AppServerRpcClient,
@@ -62,6 +62,7 @@ export type CodexSandboxMode = SandboxMode;
 export type ApprovalDecision = 'accept' | 'acceptForSession' | 'decline' | 'remote';
 
 export interface CodexBackendOptions {
+  fetchUriPolicy?: FetchUriPolicy;
   functionFileDelivery?: {
     description: string;
     filesEnabled?: boolean;
@@ -285,6 +286,7 @@ export async function mapPartsToCodexInput(
     rm: (file: string, options: { recursive: boolean; force: boolean }) => Promise<void>;
   },
   signal?: AbortSignal,
+  fetchUriPolicy?: FetchUriPolicy,
 ): Promise<MappedInput> {
   const textParts: string[] = [];
   const dataParts: string[] = [];
@@ -301,13 +303,23 @@ export async function mapPartsToCodexInput(
       continue;
     }
     if (p.kind === 'file') {
-      const mime = p.file.mimeType ?? '';
-      if (!p.file.bytes) {
+      let mime = p.file.mimeType ?? '';
+      let bytes = p.file.bytes;
+      if (!bytes && p.file.uri && fetchUriPolicy?.enabled !== false) {
+        try {
+          const fetched = await fetchUriToBytes(p.file.uri, p.file.mimeType, fetchUriPolicy, signal ?? new AbortController().signal);
+          mime = fetched.mimeType;
+          bytes = fetched.bytes;
+        } catch (error) {
+          return { ok: false, code: error instanceof FetchUriError ? error.code : 'fetch_failed', message: 'Could not fetch image URI' };
+        }
+      }
+      if (!bytes) {
         return {
           ok: false,
           code: p.file.uri ? 'unsupported_file_uri' : 'invalid_file_part',
           message: p.file.uri
-            ? 'codex backend v1 requires inline FilePart bytes; file.uri is not supported'
+            ? 'URI input fetching is disabled'
             : 'codex backend FilePart must carry inline bytes',
         };
       }
@@ -318,7 +330,7 @@ export async function mapPartsToCodexInput(
           message: `codex backend accepts image/{png,jpeg,webp,gif} (got ${mime || 'unknown'})`,
         };
       }
-      const decodedSize = decodedBase64Size(p.file.bytes);
+      const decodedSize = decodedBase64Size(bytes);
       if (decodedSize > INPUT_FILE_MAX_BYTES) {
         return {
           ok: false,
@@ -326,7 +338,7 @@ export async function mapPartsToCodexInput(
           message: `FilePart exceeds INPUT_FILE_MAX_BYTES (${decodedSize} > ${INPUT_FILE_MAX_BYTES})`,
         };
       }
-      pendingImages.push({ mime, bytes: p.file.bytes });
+      pendingImages.push({ mime, bytes });
       continue;
     }
   }
@@ -1518,7 +1530,7 @@ export function createCodexBackend(
           mkdtemp,
           writeFile,
           rm,
-        }, signal);
+        }, signal, opts.fetchUriPolicy);
         recorder.mark('map');
 
         // Tool-continuation edge case (openai-compat spec): the inbound

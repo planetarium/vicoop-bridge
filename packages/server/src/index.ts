@@ -1,3 +1,4 @@
+import { configuredManagedFiles } from './managed-files.js';
 import { loadRegistrationSigner } from './registration-signing.js';
 import { loadOutboundSigner, type PublicationAuthority } from './outbound-signature.js';
 import { watchAgentOwners } from './agent-transfer.js';
@@ -113,9 +114,11 @@ export async function startServer(opts: ServerOptions) {
   // dispatched yet, so every executing row is a previous process's orphan
   // (issue #640). Never throws; see reconcileOrphanedTasksAtStartup.
   await reconcileOrphanedTasksAtStartup(opts.db);
+  const attachments = configuredManagedFiles(opts.db);
   const registry = new Registry();
   const app = createHttpApp({
     registry,
+    attachments,
     publicationAuthority: outboundSigner,
     publicUrl: opts.publicUrl,
     db: opts.db,
@@ -131,6 +134,7 @@ export async function startServer(opts: ServerOptions) {
 
   attachWsServer(server as unknown as import('node:http').Server, {
     db: opts.db,
+    attachments,
     outboundSigner: outboundSigner?.signRequest,
     prepareOutboundRegistration: outboundSigner?.prepareRegistration,
     registry,
@@ -139,6 +143,7 @@ export async function startServer(opts: ServerOptions) {
   // Cleanup expired transient rows (device_sessions, used_siwe_nonces) and
   // prune stale a2a_tasks contexts, on startup and periodically.
   const runCleanup = (): void => {
+    void attachments?.sweep().catch(() => logEvent('attachment_cleanup_failed', {}));
     void cleanupExpiredTransients(opts.db);
     void cleanupStaleTasks(opts.db);
   };

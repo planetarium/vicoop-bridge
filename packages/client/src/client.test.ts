@@ -349,6 +349,7 @@ test('Client reconnects after WebSocket close and sends hello again', async () =
         assert.equal(frame.agentId, 'agent-1');
         assert.equal(frame.token, 'client-token');
         assert.deepEqual(frame.protocolCapabilities, [
+          'managed-files-v1',
           'caller-context-v2',
           'caller-context-v1',
           TASK_REPLAY_CAPABILITY,

@@ -1,3 +1,5 @@
+import { MANAGED_FILES_CAPABILITY, MANAGED_FILES_EXTENSION } from '@vicoop-bridge/protocol';
+import type { ManagedFiles } from './managed-files.js';
 import { parseFederatedDelegation } from './auth/federated-delegation.js';
 import type { OperationPolicyRef } from './operation-registry.js';
 import { matchingOperationNames, type OperationCallerScheme } from './operation-callers.js';
@@ -34,6 +36,7 @@ export interface AgentA2XOptions {
   publicUrl: string | undefined;
   deviceFlowEnabled: boolean;
   protocolVersion?: ProtocolVersion;
+  attachments?: ManagedFiles;
   operationPolicies?: readonly OperationPolicyRef[];
   readOperationPolicies?: (conn: ClientConnection) => Promise<readonly OperationPolicyRef[]>;
   // DB handle for the x402 offering store. Absent on deployments assembled
@@ -95,6 +98,7 @@ export function buildAgentA2XServer(
     readPolicies
       ? async (current, scheme) => matchingOperationNames(current, await readPolicies(current), scheme)
       : operationNamesFor,
+    opts.attachments,
   );
 
   const a2xServer = new A2XServer({
@@ -142,8 +146,14 @@ export function buildAgentA2XServer(
         requesterApprovalUrlTemplate: `${opts.publicUrl ?? ''}/agents/${encodeURIComponent(conn.agentId)}/approvals/{requestId}` },
     });
   }
+  if (opts.attachments && conn.protocolCapabilities?.includes(MANAGED_FILES_CAPABILITY)) {
+    a2xServer.addExtension({ uri: MANAGED_FILES_EXTENSION, required: false,
+      description: 'Reserve a direct upload using caller authentication, then send the returned file reference.',
+      params: { uploadUrl: `${opts.publicUrl ?? ''}/agents/${encodeURIComponent(conn.agentId)}/attachments` },
+    });
+  }
   const declared = wire.capabilities?.extensions ?? [];
-  const wireExtensions = declared.filter(e => e.uri !== APPROVAL_EXTENSION_URI && e.uri !== OPERATION_APPROVAL_EXTENSION_URI);
+  const wireExtensions = declared.filter(e => e.uri !== MANAGED_FILES_EXTENSION && e.uri !== APPROVAL_EXTENSION_URI && e.uri !== OPERATION_APPROVAL_EXTENSION_URI);
   const callerRuntime = conn.protocolCapabilities?.includes(CALLER_RUNTIME_V1_CAPABILITY) === true;
   const restricted = conn.allowedCallers.length > 0 || callerRuntime;
   const principals = conn.allowedCallers.map(parsePrincipal);

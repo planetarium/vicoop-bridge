@@ -1,0 +1,19 @@
+# Bridge-managed attachments
+
+A bridge operator can provide a private S3-compatible bucket for direct uploads. Set `VICOOP_ATTACHMENT_BUCKET`, `AWS_REGION` and AWS SDK credentials on the server. Use `VICOOP_ATTACHMENT_ENDPOINT` for a custom endpoint (path-style addressing). Use HTTPS in production. The bucket must support SigV4, conditional PUT, SHA-256 checksums on PUT and HEAD, and GET and DELETE. Use a dedicated unversioned bucket, or configure lifecycle expiration of noncurrent versions and delete markers. The signer needs object read, write and delete access to `attachments/*`. Storage, egress charges and retention belong to the bridge operator.
+
+Both endpoints negotiate `managed-files-v1` over the authenticated WebSocket. Without a configured bucket or a capable client, existing inline messages and historical task records continue to work. When enabled, the client queues output file parts after it has captured their bytes locally. It uploads directly, confirms with the bridge, and publishes each artifact under its original ID before completing the task. A failed transfer fails the task. Reliable replay carries the object reference. Ordinary small inputs may still use inline bytes.
+
+## Caller upload
+
+Discover the reserve endpoint in `capabilities.extensions` on the Agent Card under `https://vicoop.ai/extensions/managed-files/v1`. Use the same agent credentials and authentication headers as a message send.
+
+1. POST JSON to `/agents/{agentId}/attachments` with `size` in bytes, `mediaType` and lowercase hexadecimal `sha256`. The bridge returns HTTP 201 with `uploadUrl`, `headers` and `uri`. Anonymous callers cannot reserve input uploads.
+2. PUT the exact bytes directly to `uploadUrl` with the returned headers and matching Content-Length. A browser supplies Content-Length for a Blob of known size. Configure bucket CORS if browser clients need direct transfers. Send the caller bearer token only to the bridge.
+3. Put `uri` in an A2A file part, alongside its filename and media type. Use `file.uri` for v0.3 JSON-RPC or `Part.url` for v1.0. This opt-in extension uses an opaque reservation URI until the bridge binds it to the sending caller, agent registration and task. The worker receives a short-lived storage GET URL. Ordinary external HTTPS references use the backend's existing URI policy. Claude and OpenClaw support images and PDF, Codex supports images. The built-in readers accept up to 5 MiB per file, with up to 16 managed references per message. Caller containers accept bridge-managed inputs via the host's bounded HTTPS fetcher.
+
+## Access and retention
+
+Output reservations require the authenticated agent connection and its assigned execution. The bridge checks object size and checksum and binds the confirmed object to its task. Authorized A2A responses, including a later GetTask, carry a fresh presigned GET URL. The private database stores durable references. A signed URL grants access to anyone holding it until expiry.
+
+PUT and GET URLs last five minutes. Reservations expire after one hour. Confirmed files expire after 30 days. Expired objects and their metadata are swept hourly. After expiry the task retains the reference and the bridge stops signing it. Each caller scope per agent can reserve 256 objects or 256 MiB in total, with a 64 MiB per-file maximum. Public-agent output uses the agent's shared anonymous quota. Backend file limits still apply. Bridge-managed transfers do not require storage credentials on the caller or worker.

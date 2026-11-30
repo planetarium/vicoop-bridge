@@ -1,3 +1,4 @@
+import { managedDeliveryActive } from './managed-files.js';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { posix } from 'node:path';
@@ -78,6 +79,7 @@ const requestSchema = z.object({
 export function createCallerFileDelivery(container: string, taskId: string, emit: Emit,
   signal: AbortSignal, config: CallerFileDeliveryOptions, run: AsyncDockerRun = runDockerCommand,
   onCleanupUnconfirmed?: () => void) {
+  const managed = managedDeliveryActive.getStore();
   let total = 0, files = 0;
   let tail = Promise.resolve();
   let cleanupConfirmed = true;
@@ -124,7 +126,7 @@ export function createCallerFileDelivery(container: string, taskId: string, emit
         emit({ type: 'task.artifact', taskId, artifact: { artifactId, name: 'send-file', parts: [{ kind: 'file', file: {
           name, mimeType: inferMimeFromPath(request.path), bytes: resultData.bytes,
         } }] }, lastChunk: true });
-        return { delivered: true, artifactId, name, size: buffer.length };
+        return { ...(managed ? { queued: true } : { delivered: true }), artifactId, name, size: buffer.length };
       });
       tail = work.then(() => {}, () => {});
       return work;

@@ -147,7 +147,7 @@ export async function startSendFileMcpServer(
   }
 
   async function performSendFile(input: { path: string; name?: string }, token?: string): Promise<
-    | { ok: true; artifactId: string; size: number; realPath: string }
+    | { ok: true; queued: true; artifactId: string; size: number; realPath: string }
     | { ok: false; code: string; message: string }
   > {
     const stale = { ok: false as const, code: 'inactive-execution', message: 'The file-delivery execution binding is missing or no longer active.' };
@@ -184,7 +184,7 @@ export async function startSendFileMcpServer(
         },
       ];
       task.emit({ artifactId, name: 'send-file', parts });
-      return { ok: true, artifactId, size: read.size, realPath: read.realPath };
+      return { ok: true, queued: true, artifactId, size: read.size, realPath: read.realPath };
     } catch (err) {
       if (err instanceof SafeReadError) {
         return { ok: false, code: err.code, message: err.message };
