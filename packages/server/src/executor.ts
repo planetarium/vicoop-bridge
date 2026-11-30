@@ -571,9 +571,10 @@ export class WSForwardingExecutor extends AgentExecutor {
     const grantKey = scheme === 'federated' ? authorizationKey : directOperationGrant;
     const lookup = scheme && grantKey && admittedRevision !== undefined &&
       requestedExtensions?.includes(OPERATION_APPROVAL_EXTENSION_URI) ? this.operationNamesFor : undefined;
-    const stillAdmitted = () => !lookup || (!!admittedConnection && !!grantKey &&
-      admittedConnection === this.registry.getAgent(this.agentId) && admittedConnection.ownerPrincipal === admittedOwner &&
-      admittedConnection.ownerRevision === admittedRevision && operationGrantIsActive(grantKey, admittedConnection.allowedCallers));
+    const sameRegistration = () => !!admittedConnection && admittedConnection === this.registry.getAgent(this.agentId)
+      && admittedConnection.ownerPrincipal === admittedOwner && admittedConnection.ownerRevision === admittedRevision;
+    const stillAdmitted = () => !lookup || (sameRegistration() && !!grantKey &&
+      operationGrantIsActive(grantKey, admittedConnection!.allowedCallers));
     const dispatch = async (mark: boolean): Promise<boolean> => {
       if (!stillAdmitted()) return false;
       const operationNames = lookup && scheme && admittedConnection ? await lookup(admittedConnection, scheme) : undefined;
@@ -596,8 +597,7 @@ export class WSForwardingExecutor extends AgentExecutor {
         for (const { id, index, file } of managed) {
           wireParts[index] = { kind: 'file', file: { name: file.name, mimeType: file.mimeType, uri: urls.get(id)! } };
         }
-        if (admittedConnection !== this.registry.getAgent(this.agentId) || admittedConnection.ownerRevision !== admittedRevision)
-          throw new AttachmentError();
+        if (!sameRegistration()) throw new AttachmentError();
       }
       const marker = mark && supportsExecutionMarking(store)
         ? await store.markExecution(taskId, executionId, accumulatedArtifacts) : undefined;
@@ -605,7 +605,7 @@ export class WSForwardingExecutor extends AgentExecutor {
         interrupted = marker.terminal;
         return false;
       }
-      if (!stillAdmitted() || !this.registry.bindTask(binding)) {
+      if (!stillAdmitted() || (managed.length > 0 && !sameRegistration()) || !this.registry.bindTask(binding)) {
         if (marker) {
           if (previous) this.registry.supersedeBinding(previous);
           interrupted = await marker.failUnsent({

@@ -35,12 +35,11 @@ export class AttachmentRequests {
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(120_000), ...(fileSignal ? [fileSignal] : [])]);
       const sha256 = createHash('sha256').update(bytes).digest('hex');
       const step = () => AbortSignal.any([deadline, AbortSignal.timeout(5_000)]);
-      const { id, uploadUrl } = await request({ kind: 'reserve', size: bytes.length, mediaType, sha256 }, step());
-      if (!uploadUrl) throw new Error('Missing attachment upload target');
+      const { id, uploadUrl, headers } = await request({ kind: 'reserve', size: bytes.length, mediaType, sha256 }, step());
+      if (!uploadUrl || !headers) throw new Error('Missing attachment upload target');
       for (let attempt = 0; ; attempt++) {
         const res = await fetch(uploadUrl, { method: 'PUT', redirect: 'error', signal: deadline,
-          headers: { 'content-type': mediaType, 'content-length': String(bytes.length),
-            'if-none-match': '*', 'x-amz-checksum-sha256': Buffer.from(sha256, 'hex').toString('base64') }, body: new Uint8Array(bytes) })
+          headers, body: new Uint8Array(bytes) })
           .catch(() => undefined);
         await res?.body?.cancel();
         if (res?.ok || res?.status === 412) break;

@@ -1,6 +1,6 @@
 import { MANAGED_FILES_CAPABILITY } from '@vicoop-bridge/protocol';
 import { managedDeliveryActive, AttachmentDelivery, AttachmentRequests, type UploadFile } from './managed-files.js';
-import { fetchUriToBytes } from './backends/fetch-uri-file.js';
+import { buildHeartbeatStatusFrame, HEARTBEAT_INTERVAL_MS } from './backends/heartbeat.js';
 import { cancelRuntime } from './runtime-cancellation.js';
 import { randomUUID } from 'node:crypto';
 import { OUTBOUND_CAPABILITY, type OutboundRequest, type OutboundHeaders } from '@vicoop-bridge/protocol';
@@ -140,6 +140,7 @@ const DEFAULT_COLLISION_BACKOFF_MS = 300_000;
 
 type TaskUpFrame = Extract<UpFrame, { taskId: string }>;
 interface ClientRun {
+  uploadHeartbeat?: () => void;
   controller: AbortController;
   suppressed: boolean;
   executionId?: string;
@@ -485,6 +486,7 @@ export class Client {
           this.replayReady = true;
           this.negotiatedMaxFrameBytes = frame.maxFrameBytes;
           this.flushPendingFrames(ws);
+          for (const run of this.inflight.values()) run.uploadHeartbeat?.();
           break;
         case 'task.ack':
           this.acknowledgeFrames(frame.executionId, frame.acceptedSeq);
@@ -1074,29 +1076,22 @@ export class Client {
     this.inflight.set(frame.taskId, run);
     try {
       const approvalEmit = (f: UpFrame) => { if (!run.suppressed) this.sendTaskFrame(run, f as TaskUpFrame); };
-      const upload = this.attachmentsReady && frame.executionId
+      const transfer = this.attachmentsReady && frame.executionId
         ? this.attachments.createUploader(frame.taskId, frame.executionId, controller.signal, request => {
           if (!this.attachmentsReady || this.ws?.readyState !== WebSocket.OPEN || run.suppressed)
             throw new Error('Bridge disconnected');
           this.ws.send(encodeFrame(request));
         }) : undefined;
-      // Caller containers disable general URI fetching. Only the server can
-      // mark input indices after checking ownership and issuing a read URL.
-      if (frame.managedInputIndices?.length && this.opts.backend.requiresCallerScope) {
-        try {
-          const parts = frame.message.parts.slice();
-          for (const index of frame.managedInputIndices) {
-            const part = parts[index];
-            if (part?.kind !== 'file' || !part.file.uri) throw new Error('Invalid managed input');
-            const file = await fetchUriToBytes(part.file.uri, part.file.mimeType, undefined, controller.signal);
-            parts[index] = { kind: 'file', file: { ...file, name: part.file.name } };
-          }
-          frame = { ...frame, message: { ...frame.message, parts } };
-        } catch {
-          approvalEmit({ type: 'task.fail', taskId: frame.taskId, error: { code: 'invalid_attachment', message: 'Could not read managed input' } });
-          return;
-        }
-      }
+      const upload: UploadFile | undefined = transfer && (async (bytes, mediaType, signal) => {
+        const heartbeat = () => {
+          if (this.replayReady && !controller.signal.aborted && !signal?.aborted)
+            approvalEmit(buildHeartbeatStatusFrame(frame.taskId));
+        };
+        run.uploadHeartbeat = heartbeat;
+        const timer = setInterval(heartbeat, HEARTBEAT_INTERVAL_MS);
+        try { return await transfer(bytes, mediaType, signal); }
+        finally { clearInterval(timer); run.uploadHeartbeat = undefined; }
+      });
       await this.approvals.run(frame, controller.signal, this.approvalsReady, approvalEmit, () => processTask(frame, controller.signal, {
         backend: this.opts.backend,
         upload,

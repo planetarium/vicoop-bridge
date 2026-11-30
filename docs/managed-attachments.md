@@ -1,6 +1,15 @@
 # Bridge-managed attachments
 
-A bridge operator can provide a private S3-compatible bucket for direct uploads. Set `VICOOP_ATTACHMENT_BUCKET`, `AWS_REGION` and AWS SDK credentials on the server. Use `VICOOP_ATTACHMENT_ENDPOINT` for a custom endpoint (path-style addressing). Use HTTPS in production. The bucket must support SigV4, conditional PUT, SHA-256 checksums on PUT and HEAD, and GET and DELETE. Use a dedicated unversioned bucket, or configure lifecycle expiration of noncurrent versions and delete markers. The signer needs object read, write and delete access to `attachments/*`. Storage, egress charges and retention belong to the bridge operator.
+The bridge operator supplies a private, path-style S3-compatible bucket and pays for storage and downloads. The bridge signs requests locally with the standalone `aws4` library. All storage requests go to the configured endpoint. A self-hosted Silo server works with credentials issued by its operator.
+
+| Server setting | Value |
+| --- | --- |
+| `VICOOP_ATTACHMENT_ENDPOINT` | Provider's HTTPS endpoint, reachable by the bridge, workers and callers. HTTP loopback is supported for local testing. |
+| `VICOOP_ATTACHMENT_BUCKET` | Existing private bucket. Leave unset to disable managed attachments. |
+| `VICOOP_ATTACHMENT_ACCESS_KEY`, `VICOOP_ATTACHMENT_SECRET_KEY` | Provider-issued object credentials scoped to read, write and delete under `attachments/*`. |
+| `VICOOP_ATTACHMENT_REGION` | Provider's SigV4 signing region. Defaults to `us-east-1`. |
+
+The store must enforce signed content length and type, SHA-256 checksums and create-only PUT (`If-None-Match: *`). HEAD must return the stored SHA-256 checksum. Use a dedicated unversioned bucket, or configure lifecycle expiration of noncurrent versions and delete markers. To verify a provider, run `pnpm exec tsx scripts/managed-files-smoke.ts` from `packages/server` with a disposable PostgreSQL database (`DATABASE_URL`) and bucket.
 
 Both endpoints negotiate `managed-files-v1` over the authenticated WebSocket. Without a configured bucket or a capable client, existing inline messages and historical task records continue to work. When enabled, the client queues output file parts after it has captured their bytes locally. It uploads directly, confirms with the bridge, and publishes each artifact under its original ID before completing the task. A failed transfer fails the task. Reliable replay carries the object reference. Ordinary small inputs may still use inline bytes.
 

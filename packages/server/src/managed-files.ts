@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { S3Client, PutObjectCommand, HeadObjectCommand, GetObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { AttachmentStore } from './attachment-store.js';
 import { MANAGED_FILE_PREFIX, type UploadDescriptor } from '@vicoop-bridge/protocol';
 import type { Sql, SqlExecutor } from './db.js';
 import type { TaskBinding, ClientConnection } from './registry.js';
@@ -35,9 +34,7 @@ export class AttachmentError extends Error {
 }
 
 export class ManagedFiles {
-  constructor(private db: Sql, private s3: S3Client, private bucket: string) {}
-
-  private object(id: string) { return { Bucket: this.bucket, Key: `attachments/${id}` }; }
+  constructor(private db: Sql, private store: AttachmentStore) {}
 
   async reserve(scope: AttachmentScope, file: UploadDescriptor, output?: { task: string; execution: string }) {
     const id = randomUUID();
@@ -53,13 +50,7 @@ export class ManagedFiles {
           ${output?.execution ?? null},${file.size},${file.mediaType},${file.sha256},
           now() + ${attachmentLifetime.unclaimed} * interval '1 second')`;
     });
-    // Sign length, checksum and the create-only precondition.
-    const uploadUrl = await getSignedUrl(this.s3, new PutObjectCommand({
-      ...this.object(id), ContentLength: file.size, ContentType: file.mediaType, IfNoneMatch: '*',
-      ChecksumSHA256: Buffer.from(file.sha256, 'hex').toString('base64'),
-    }), { expiresIn: attachmentLifetime.upload, unhoistableHeaders: new Set(['x-amz-checksum-sha256']),
-      signableHeaders: new Set(['content-length', 'content-type', 'if-none-match']) });
-    return { id, uploadUrl };
+    return { id, ...this.store.upload(id, file, attachmentLifetime.upload) };
   }
 
   // A confirmed input can be retried within its original task. Serialize its
@@ -71,7 +62,7 @@ export class ManagedFiles {
       // locks in stable order and commit all input claims together.
       for (const id of [...new Set(ids)].sort()) {
         await this.confirm(id, scope, task, undefined, tx);
-        urls.set(id, await this.signDownload(id));
+        urls.set(id, this.signDownload(id));
       }
       return urls;
     });
@@ -84,8 +75,8 @@ export class ManagedFiles {
     const [row] = await db`SELECT size_bytes, sha256, confirmed FROM bridge_private.attachments WHERE ${match}`;
     if (!row) throw new AttachmentError();
     if (row.confirmed) return;
-    const head = await this.s3.send(new HeadObjectCommand({ ...this.object(id), ChecksumMode: 'ENABLED' })).catch(() => { throw new AttachmentError(); });
-    if (head.ContentLength !== Number(row.size_bytes) || head.ChecksumSHA256 !== Buffer.from(row.sha256, 'hex').toString('base64')) throw new AttachmentError();
+    const matches = await this.store.matches(id, Number(row.size_bytes), row.sha256).catch(() => false);
+    if (!matches) throw new AttachmentError();
     const updated = await db`UPDATE bridge_private.attachments SET confirmed=true, task_id=${task},
       expires_at=now() + ${attachmentLifetime.retained} * interval '1 second' WHERE ${match} RETURNING id`;
     if (!updated.length) throw new AttachmentError();
@@ -100,29 +91,35 @@ export class ManagedFiles {
   }
 
   private signDownload(id: string) {
-    return getSignedUrl(this.s3, new GetObjectCommand(this.object(id)), { expiresIn: attachmentLifetime.download });
+    return this.store.download(id, attachmentLifetime.download);
   }
 
   async sweep() {
     // Leave the row charged to its owner until object deletion succeeds.
-    const expired = await this.db`SELECT id FROM bridge_private.attachments WHERE expires_at <= now()
-      ORDER BY expires_at LIMIT 256`;
-    for (const row of expired) {
-      await this.db.begin(async tx => {
-        const [locked] = await tx`SELECT id FROM bridge_private.attachments WHERE id=${row.id}
-          AND expires_at <= now() FOR UPDATE SKIP LOCKED`;
-        if (!locked) return;
-        await this.s3.send(new DeleteObjectCommand(this.object(row.id)));
-        await tx`DELETE FROM bridge_private.attachments WHERE id=${row.id}`;
-      });
+    let after: string | null = null;
+    let failures = 0;
+    for (;;) {
+      const expired: { id: string }[] = await this.db`SELECT id FROM bridge_private.attachments
+        WHERE expires_at <= now() AND (${after}::uuid IS NULL OR id > ${after}::uuid) ORDER BY id LIMIT 256`;
+      for (const row of expired) {
+        try {
+          await this.db.begin(async tx => {
+            const [locked] = await tx`SELECT id FROM bridge_private.attachments WHERE id=${row.id}
+              AND expires_at <= now() FOR UPDATE SKIP LOCKED`;
+            if (!locked) return;
+            await this.store.remove(row.id);
+            await tx`DELETE FROM bridge_private.attachments WHERE id=${row.id}`;
+          });
+        } catch { failures++; }
+      }
+      if (expired.length < 256) break;
+      after = expired[expired.length - 1]!.id;
     }
+    if (failures) throw new Error(`Failed to remove ${failures} expired attachments`);
   }
 }
 
 export function configuredManagedFiles(db: Sql, env = process.env) {
-  if (!env.VICOOP_ATTACHMENT_BUCKET) return undefined;
-  const endpoint = env.VICOOP_ATTACHMENT_ENDPOINT;
-  const client = new S3Client({ region: env.AWS_REGION || 'us-east-1', endpoint,
-    forcePathStyle: !!endpoint, maxAttempts: 2, requestHandler: { connectionTimeout: 3_000, requestTimeout: 10_000 } });
-  return new ManagedFiles(db, client, env.VICOOP_ATTACHMENT_BUCKET);
+  const store = AttachmentStore.configured(env);
+  return store && new ManagedFiles(db, store);
 }

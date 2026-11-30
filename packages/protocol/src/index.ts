@@ -634,7 +634,7 @@ export const TaskAssignFrame = z.object({
   contextId: z.string(),
   message: Message,
   requestedExtensions: z.array(z.string()).optional(),
-  managedInputIndices: z.array(z.number().int().nonnegative()).optional(),
+  managedInputIndices: z.array(z.number().int().nonnegative()).max(16).optional(),
   operationNames: z.array(z.string()).optional(),
   caller: CallerContext.optional(),
   executionScope: ExecutionScopeV1.optional(),
@@ -690,7 +690,7 @@ export const DownFrame = z.discriminatedUnion('type', [
   HelloAckFrame,
   z.object({
     type: z.literal('attachment.result'), requestId: z.string().uuid(),
-    result: z.object({ id: z.string().uuid(), uploadUrl: z.string().optional() }).nullable(),
+    result: z.object({ id: z.string().uuid(), uploadUrl: z.string().optional(), headers: z.record(z.string()).optional() }).nullable(),
   }),
   OutboundResultFrame,
   ApprovalResolveFrame,

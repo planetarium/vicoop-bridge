@@ -1428,12 +1428,9 @@ export function createHttpApp(opts: ServerHttpOptions): Hono {
     const file = UploadDescriptor.strict().safeParse(await c.req.json().catch(() => null));
     if (!file.success) return c.json({ error: 'Expected size, mediaType and hex SHA-256' }, 400);
     try {
-      const { id, uploadUrl } = await opts.attachments.reserve(fileScope(c), file.data);
+      const { id, uploadUrl, headers } = await opts.attachments.reserve(fileScope(c), file.data);
       c.header('Cache-Control', 'no-store');
-      return c.json({ uri: MANAGED_FILE_PREFIX + id, uploadUrl, headers: {
-        'content-type': file.data.mediaType, 'if-none-match': '*',
-        'x-amz-checksum-sha256': Buffer.from(file.data.sha256, 'hex').toString('base64'),
-      } }, 201);
+      return c.json({ uri: MANAGED_FILE_PREFIX + id, uploadUrl, headers }, 201);
     } catch (error) {
       if (error instanceof AttachmentError) return c.json({ error: error.message }, 429);
       throw error;

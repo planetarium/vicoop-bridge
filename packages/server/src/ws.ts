@@ -443,6 +443,7 @@ function handleConnection(ws: WebSocket, _req: IncomingMessage, opts: ServerWsOp
         }
         const scope = attachmentScope(conn, binding);
         if (scope.registration !== binding.attachmentRegistration) { reply(null); return; }
+        opts.registry.resumeBinding(binding.taskId, conn.agentId);
         pendingAttachments++;
         const op = frame.operation;
         const result = op.kind === 'reserve'
