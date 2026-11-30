@@ -1425,3 +1425,20 @@ CREATE TABLE IF NOT EXISTS bridge_private.publication_control (
   wrapping_tag TEXT NOT NULL,
   paused BOOLEAN NOT NULL DEFAULT FALSE
 );
+
+-- Managed attachment metadata. The private bucket holds the bytes.
+CREATE TABLE IF NOT EXISTS bridge_private.attachments (
+  id UUID PRIMARY KEY,
+  agent TEXT NOT NULL,
+  caller_scope TEXT NOT NULL,
+  registration TEXT NOT NULL,
+  task_id TEXT,
+  execution_id TEXT,
+  size_bytes BIGINT NOT NULL,
+  media_type TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  confirmed BOOLEAN NOT NULL DEFAULT false,
+  expires_at TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS attachments_quota ON bridge_private.attachments (agent, caller_scope);
+CREATE INDEX IF NOT EXISTS attachments_expiry ON bridge_private.attachments (expires_at);

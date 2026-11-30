@@ -1625,3 +1625,29 @@ test('replay-capable polling re-sends stored file bytes only when the artifacts 
       await sql.end();
     }
   });
+
+test('a transfer during task marker persistence cannot receive a signed input URL', async () => {
+  const registry = new Registry();
+  const socket = makeWsCapture();
+  const conn = { agentId: 'files', clientId: 'worker', ownerPrincipal: 'owner', ownerRevision: 1,
+    protocolCapabilities: ['managed-files-v1', TASK_REPLAY_CAPABILITY], agentCard: makeAgentCard(),
+    allowedCallers: ['google:sub:42'], ws: socket.ws, connectedAt: 0 };
+  registry.registerAgent(conn);
+  const store = new InMemoryTaskStore();
+  let unsent = 0;
+  Object.assign(store, { markExecution: async () => {
+    registry.updateOwner('files', 'new-owner', 2, null);
+    return { failUnsent: async () => { unsent++; } };
+  } });
+  const id = 'af188524-bcc4-4c93-bfea-e80de0e2cbcd';
+  const attachments = { claimInputs: async () => new Map([[id, 'https://storage.example/private']]) };
+  const executor = new WSForwardingExecutor('files', registry, store, undefined, undefined, undefined,
+    attachments as unknown as import('./managed-files.js').ManagedFiles);
+  const task = await store.createTask({ contextId: 'files' });
+  const stream = executor.executeStream(task, { messageId: 'input', role: 'user', metadata: { _principalId: 'google:42' },
+    parts: [{ url: 'urn:vicoop:attachment:' + id }] });
+  for await (const _ of stream) void _;
+  assert.equal(unsent, 1);
+  assert.equal(registry.getBinding(task.id), undefined);
+  assert.equal(socket.sent.some(raw => parseDownFrame(raw).type === 'task.assign'), false);
+});

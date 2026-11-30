@@ -1,8 +1,9 @@
+import { managedDelivery } from './managed-files.js';
 import { cancelRuntime, cancellationSource, observeCancellation } from './runtime-cancellation.js';
 import { callerFailureDiagnostic } from './caller-runtime-diagnostics.js';
 import { CallerExecutionScheduler, CallerQueueFullError } from './caller-execution-scheduler.js';
 import { CallerStorageHelperUnconfirmedError } from './caller-storage.js';
-import { INPUT_FILE_MAX_BYTES, INPUT_IMAGE_MIME, decodedBase64Size } from './backends/fetch-uri-file.js';
+import { INPUT_FILE_MAX_BYTES, INPUT_IMAGE_MIME, decodedBase64Size, fetchUriToBytes } from './backends/fetch-uri-file.js';
 import {
   ExecutionScopeV1,
   parseFederatedPrincipal,
@@ -166,12 +167,14 @@ export class CallerScopedBackend implements Backend {
       throw new Error(
         'scope does not match authenticated caller, agent and execution',
       );
+    const managed = new Set(task.managedInputIndices);
+    if (managed.size > 16) throw new Error('Too many managed input files');
     if (
       (task.requestedExtensions ?? []).includes(OPENAI_COMPAT_EXTENSION_URI) ||
       (task.message.extensions ?? []).includes(OPENAI_COMPAT_EXTENSION_URI) ||
       task.message.metadata?.[OPENAI_COMPAT_EXTENSION_URI] !== undefined ||
       task.message.parts.some(
-        (p) => p.kind === 'data' || (p.kind === 'file' && !p.file.bytes),
+        (p, index) => p.kind === 'data' || (p.kind === 'file' && !p.file.bytes && !(p.file.uri && managed.has(index))),
       )
     )
       throw new Error(
@@ -184,10 +187,30 @@ export class CallerScopedBackend implements Backend {
       if (part.kind !== 'file') continue;
       const mime = part.file.mimeType ?? '';
       if ((!INPUT_IMAGE_MIME.has(mime) && !(this.pool.kind === 'claude' && mime === 'application/pdf')) ||
-          decodedBase64Size(part.file.bytes!) > INPUT_FILE_MAX_BYTES)
+          (part.file.bytes && decodedBase64Size(part.file.bytes) > INPUT_FILE_MAX_BYTES))
         throw new Error('unsupported caller-runtime file MIME or size');
     }
     return scope.id;
+  }
+  // Only the bridge can mark these indices after validating a reservation.
+  // Fetch after scheduler admission, before allocating or modifying a container.
+  private async resolveInputs(task: TaskAssignFrame, emit: Emit, signal: AbortSignal) {
+    if (!task.managedInputIndices?.length) return task;
+    const parts = task.message.parts.slice();
+    try {
+      const readInput = managedDelivery.getStore()?.readInput;
+      if (!readInput) throw new Error('Missing managed input reader');
+      for (const index of task.managedInputIndices) {
+        const part = parts[index];
+        if (part?.kind !== 'file' || !part.file.uri) throw new Error('Invalid managed input');
+        const file = await fetchUriToBytes(await readInput(index, signal), part.file.mimeType, undefined, signal);
+        parts[index] = { kind: 'file', file: { ...file, name: part.file.name } };
+      }
+    } catch {
+      this.fail(task, emit, 'invalid_attachment', 'Could not read managed input');
+      return undefined;
+    }
+    return { ...task, message: { ...task.message, parts } };
   }
   private fail(
     task: TaskAssignFrame,
@@ -300,6 +323,9 @@ export class CallerScopedBackend implements Backend {
         );
         return;
       }
+      const resolved = task.managedInputIndices?.length ? await this.resolveInputs(task, emit, controller.signal) : task;
+      if (!resolved) return;
+      task = resolved;
       phase = 'allocation';
       resuming = entry.recovered && !entry.worker;
       const container = await this.pool.acquire(
@@ -547,6 +573,9 @@ export class CallerScopedBackend implements Backend {
         this.fail(task, emit, 'runtime_capacity', 'Caller conversation capacity reached');
         return;
       }
+      const resolved = task.managedInputIndices?.length ? await this.resolveInputs(task, emit, controller.signal) : task;
+      if (!resolved) return;
+      task = resolved;
       phase = 'allocation';
       acquired = true; // Persisted context intent determines what cleanup may touch.
       const container = await this.pool.acquireContext(id, context, controller.signal,

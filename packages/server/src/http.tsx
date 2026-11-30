@@ -1,3 +1,7 @@
+import { bodyLimit } from 'hono/body-limit';
+import { UploadDescriptor, MANAGED_FILE_PREFIX, MANAGED_FILES_CAPABILITY } from '@vicoop-bridge/protocol';
+import { AttachmentError, attachmentScope, type ManagedFiles } from './managed-files.js';
+import { renderAttachments } from './attachment-response.js';
 import { ApprovalDecision, OPERATION_APPROVAL_EXTENSION_URI } from '@vicoop-bridge/protocol';
 import { transferAgent } from './agent-transfer.js';
 import { authorizeRequesterApproval, RequesterDecisionBody, requesterApprovalResponse } from './requester-approvals.js';
@@ -110,6 +114,7 @@ import {
 } from './oauth/token-exchange/authorization.js';
 
 export interface ServerHttpOptions {
+  attachments?: ManagedFiles;
   publicationAuthority?: import('./outbound-signature.js').PublicationAuthority;
   operationPolicies?: OperationDefinition[];
   registry: Registry;
@@ -247,6 +252,7 @@ export function createHttpApp(opts: ServerHttpOptions): Hono {
   }
   const agentCardOpts = (conn: ClientConnection): AgentA2XOptions => ({
     publicUrl: opts.publicUrl,
+    attachments: opts.attachments,
     operationPolicies: cardPolicies.get(conn.agentId) ?? [],
     readOperationPolicies: loadPolicies,
     deviceFlowEnabled,
@@ -1401,6 +1407,35 @@ export function createHttpApp(opts: ServerHttpOptions): Hono {
     siweDomain,
     responseFormat: 'http-json',
   });
+  function fileScope(c: Context) {
+    const caller = getCaller(c);
+    return attachmentScope(getAgentConn(c), {
+      principalId: caller?.principalId, actorId: caller?.actorId,
+      authorizationKey: caller?.tokenExchange?.allowedCaller,
+      authorizationProfile: caller ? caller.tokenExchange?.profileId : PUBLIC_TASK_PROFILE,
+    });
+  }
+  const renderResult = (c: Context, result: unknown) => opts.attachments
+    ? renderAttachments(result, opts.attachments, fileScope(c)) : result;
+
+  app.post('/agents/:id/attachments', httpJsonAuthMw, bodyLimit({ maxSize: 2048 }), async c => {
+    if (!opts.attachments || !getAgentConn(c).protocolCapabilities?.includes(MANAGED_FILES_CAPABILITY))
+      return c.json({ error: 'Managed attachments unavailable' }, 404);
+    const caller = getCaller(c);
+    if (!caller) return c.json({ error: 'Authenticated caller required' }, 403);
+    const denied = await enforceTaskOperation(c, caller, { kind: 'message', name: 'message.send' }, 'http-json');
+    if (denied) return denied;
+    const file = UploadDescriptor.strict().safeParse(await c.req.json().catch(() => null));
+    if (!file.success) return c.json({ error: 'Expected size, mediaType and hex SHA-256' }, 400);
+    try {
+      const { id, uploadUrl, headers } = await opts.attachments.reserve(fileScope(c), file.data);
+      c.header('Cache-Control', 'no-store');
+      return c.json({ uri: MANAGED_FILE_PREFIX + id, uploadUrl, headers }, 201);
+    } catch (error) {
+      if (error instanceof AttachmentError) return c.json({ error: error.message }, 429);
+      throw error;
+    }
+  });
   // Also opens this request's execution-writer scope (execution-marker.ts):
   // task-store writes are tied to the execution the request dispatches.
   const listAccessMw: MiddlewareHandler = async (c, next) => {
@@ -1433,7 +1468,7 @@ export function createHttpApp(opts: ServerHttpOptions): Hono {
     await prepareAgentRequestBody(parsed, c, caller, conn, 'jsonrpc');
     const handler = getHandlerForConn(conn);
     const result = await handler.handle(parsed);
-    return handleHandlerResult(result, c, streamDetach(conn, operation, 'jsonrpc-v0.3'));
+    return handleHandlerResult(await renderResult(c, result), c, streamDetach(conn, operation, 'jsonrpc-v0.3'));
   });
 
   // A2A v1 JSON-RPC binding. v1 method names and wire shapes are handled by a
@@ -1458,7 +1493,7 @@ export function createHttpApp(opts: ServerHttpOptions): Hono {
     if (taskRejection) return taskRejection;
     await prepareAgentRequestBody(body, c, caller, conn, 'jsonrpc');
     const result = await getHandlerV1ForConn(conn).handle(body, getRequestContext(c));
-    return handleHandlerResult(result, c, streamDetach(conn, operation, 'jsonrpc-v1'));
+    return handleHandlerResult(await renderResult(c, result), c, streamDetach(conn, operation, 'jsonrpc-v1'));
   });
 
   // A2A v1 HTTP+JSON binding. Operation paths are relative to the same base
@@ -1511,7 +1546,7 @@ export function createHttpApp(opts: ServerHttpOptions): Hono {
       body,
       context,
     });
-    return handleHttpJsonResponse(response, streamDetach(conn, operation, 'http-json-v1'));
+    return handleHttpJsonResponse({ ...response, body: await renderResult(c, response.body) }, streamDetach(conn, operation, 'http-json-v1'));
   });
 
   // Admin UI — serve static SPA from /admin

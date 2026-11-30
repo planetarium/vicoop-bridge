@@ -9,6 +9,15 @@ export const PROTOCOL_VERSION = '0.1';
 // execution ID and a per-execution sequence number, and retain frames until the
 // server acknowledges them. Legacy clients and servers continue to use the
 // original taskId-only frames.
+export const MANAGED_FILES_CAPABILITY = 'managed-files-v1';
+export const MANAGED_FILE_PREFIX = 'urn:vicoop:attachment:';
+export const MANAGED_FILES_EXTENSION = 'https://vicoop.ai/extensions/managed-files/v1';
+export const UploadDescriptor = z.object({
+  size: z.number().int().min(0).max(64 * 1024 * 1024),
+  sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  mediaType: z.string().max(127).regex(/^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+$/),
+});
+export type UploadDescriptor = z.infer<typeof UploadDescriptor>;
 export const TASK_REPLAY_CAPABILITY = 'task-replay-v1';
 export const REMOTE_APPROVAL_CAPABILITY = 'remote-tool-approval-v1';
 export const MAX_OPERATION_FIELDS = 32;
@@ -598,6 +607,15 @@ export const ApprovalResolveFrame = z.object({
 
 export const UpFrame = z.discriminatedUnion('type', [
   HelloFrame,
+  z.object({
+    type: z.literal('attachment.request'), requestId: z.string().uuid(),
+    task: z.string().min(1).max(256), executionId: z.string().min(1).max(128),
+    operation: z.discriminatedUnion('kind', [
+      UploadDescriptor.extend({ kind: z.literal('reserve') }),
+      z.object({ kind: z.literal('readInput'), index: z.number().int().nonnegative() }),
+      z.object({ kind: z.literal('confirm'), id: z.string().uuid() }),
+    ]),
+  }),
   OutboundSignFrame,
   ApprovalRequestFrame,
   ApprovalReceivedFrame,
@@ -617,6 +635,7 @@ export const TaskAssignFrame = z.object({
   contextId: z.string(),
   message: Message,
   requestedExtensions: z.array(z.string()).optional(),
+  managedInputIndices: z.array(z.number().int().nonnegative()).max(16).optional(),
   operationNames: z.array(z.string()).optional(),
   caller: CallerContext.optional(),
   executionScope: ExecutionScopeV1.optional(),
@@ -670,6 +689,10 @@ export type UsageRequestFrame = z.infer<typeof UsageRequestFrame>;
 
 export const DownFrame = z.discriminatedUnion('type', [
   HelloAckFrame,
+  z.object({
+    type: z.literal('attachment.result'), requestId: z.string().uuid(),
+    result: z.object({ id: z.string().uuid(), uploadUrl: z.string().optional(), downloadUrl: z.string().optional(), headers: z.record(z.string()).optional() }).nullable(),
+  }),
   OutboundResultFrame,
   ApprovalResolveFrame,
   TaskAckFrame,

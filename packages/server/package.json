@@ -12,6 +12,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json && node -e \"const fs=require('fs'); fs.rmSync('dist/cards',{recursive:true,force:true}); fs.cpSync('src/cards','dist/cards',{recursive:true});\"",
+    "check:attachment-store": "tsx scripts/check-attachment-store.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "dev": "tsx watch src/cli.ts",
     "start": "tsx src/cli.ts",
@@ -32,6 +33,7 @@
     "@x402/core": "^2.21.0",
     "@x402/evm": "^2.21.0",
     "ai": "^6.0.162",
+    "aws4": "^1.13.2",
     "express": "^5.2.1",
     "google-auth-library": "^10.6.2",
     "hono": "^4.6.11",
@@ -47,6 +49,7 @@
     "zod": "^3.23.8"
   },
   "devDependencies": {
+    "@types/aws4": "^1.11.6",
     "@types/express": "^5.0.6",
     "@types/pg": "^8.20.0",
     "@types/ws": "^8.5.13",

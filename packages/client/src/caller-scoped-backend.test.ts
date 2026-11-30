@@ -273,6 +273,10 @@ test('failed cleanup quarantines only the affected scope', async () => {
 test('retained scope and context limits reject without clearing existing conversations', async () => {
   const f = fixture(undefined, { maxScopes: 1, maxContexts: 1 });
   await f.run();
+  const incoming = task('bob');
+  incoming.managedInputIndices = [0];
+  incoming.message.parts = [{ kind: 'file', file: { uri: 'https://127.0.0.1/private', mimeType: 'image/png' } }];
+  assert.match(JSON.stringify(await f.run(incoming)), /runtime_capacity/);
   assert.match(JSON.stringify(await f.run(task('bob'))), /runtime_capacity/);
   assert.match(
     JSON.stringify(await f.run(task('alice', 'new'))),

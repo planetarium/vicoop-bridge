@@ -26,7 +26,7 @@ test('custom cards retain service descriptions but cannot advertise only unsuppo
   const custom = AgentCard.parse({ name: 'service', version: '1', description: 'Weather service', defaultInputModes: ['text/plain', 'application/json'], defaultOutputModes: ['image/png'], skills: [{ id: 'files', name: 'files', description: 'service', tags: [], outputModes: ['application/pdf'] }] });
   const card = callerRuntimeCard(custom, 'codex', true);
   assert.match(card.description!, /Weather service/);
-  assert.match(card.description!, /JSON data parts and URI files are unsupported/);
+  assert.match(card.description!, /JSON data parts and arbitrary URI files are unsupported/);
   assert.deepEqual(card.defaultInputModes, ['text/plain']);
   assert.deepEqual(card.defaultOutputModes, ['text/plain']);
   assert.throws(() => callerRuntimeCard({ ...custom, defaultInputModes: ['application/json'] }, 'codex', true), /must advertise supported/);
@@ -45,7 +45,7 @@ test('file delivery is advertised only for explicitly enabled Claude and Codex c
     const card = AgentCard.parse(resolveBundledCard(kind));
     const enabled = callerRuntimeCard(card, kind, false, true);
     assert.deepEqual(enabled.defaultOutputModes, ['text/plain', '*/*']);
-    assert.match(enabled.description!, /inline A2A FileParts/);
+    assert.match(enabled.description!, /A2A FileParts/);
     assert.deepEqual(callerRuntimeCard(card, kind).defaultOutputModes, ['text/plain']);
   }
   assert.throws(() => callerRuntimeCard(AgentCard.parse(resolveBundledCard('claude')), 'openclaw', false, true), /Claude and Codex only/);

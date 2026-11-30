@@ -165,6 +165,7 @@ export async function createCallerRuntime(args: {
             })
           : createCodexExecutionBackend({
               ...args.codex,
+              fetchUriPolicy: { enabled: false },
               functionFileDelivery: codexSelected?.responsesProvider && fileDelivery ? fileDelivery : undefined,
               ...(providerModel ? {
                 appServerArgs: codexProviderAppServerArgs(codexSelected),
