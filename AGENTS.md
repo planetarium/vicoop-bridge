@@ -7,6 +7,10 @@ outbound WebSocket to a public server.
 `CLAUDE.md` in the repo root is a symlink to this file. Keep edits to
 this file; both names resolve to the same content.
 
+## GitHub issues
+
+Write GitHub issue titles and bodies in English, regardless of the language used in the conversation.
+
 ## Packages
 
 | Path                  | Package                       | Role                                                                                  | Released via      |
