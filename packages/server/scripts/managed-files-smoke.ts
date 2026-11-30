@@ -53,10 +53,21 @@ try {
         assert.equal((await networkFetch(p.file.uri!)).status, 200);
         const readInput = managedDelivery.getStore()!.readInput!;
         await assert.rejects(readInput(task.message.parts.length, signal));
+        const index = task.message.parts.indexOf(p);
+        const conn = registry.getAgent(agent)!;
+        const revision = conn.ownerRevision;
+        const download = storage.download.bind(storage);
+        storage.download = async (...args) => {
+          const url = await download(...args);
+          conn.ownerRevision = (revision ?? 0) + 1;
+          return url;
+        };
+        try { await assert.rejects(readInput(index, signal), 'discard a grant if ownership changes during signing'); }
+        finally { conn.ownerRevision = revision; storage.download = download; }
         await delay(10_000);
         assert.equal((await networkFetch(p.file.uri!)).status, 403);
         attachmentLifetime.download = 300;
-        const fresh = await readInput(task.message.parts.indexOf(p), signal);
+        const fresh = await readInput(index, signal);
         assert.deepEqual(Buffer.from(await (await networkFetch(fresh)).arrayBuffer()), input);
       }
       const local = createCallerFileDelivery('test', task.taskId, emit, signal,

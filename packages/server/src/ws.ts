@@ -455,12 +455,14 @@ function handleConnection(ws: WebSocket, _req: IncomingMessage, opts: ServerWsOp
             return id && downloadUrl ? { id, downloadUrl } : null;
           }
           await files.confirm(op.id, scope, frame.task, frame.executionId);
-          (binding.confirmedAttachments ??= new Set()).add(MANAGED_FILE_PREFIX + op.id);
           return { id: op.id };
         })();
-        void result.then(value => reply(opts.registry.getAgent(conn.agentId)?.ws === ws &&
-          opts.registry.getBinding(frame.task) === binding ? value : null))
-          .catch(() => reply(null)).finally(() => { pendingAttachments--; });
+        void result.then(value => {
+          if (opts.registry.getAgent(conn.agentId)?.ws !== ws || opts.registry.getBinding(frame.task) !== binding ||
+              attachmentScope(conn, binding).registration !== binding.attachmentRegistration) return reply(null);
+          if (op.kind === 'confirm' && value) (binding.confirmedAttachments ??= new Set()).add(MANAGED_FILE_PREFIX + op.id);
+          reply(value);
+        }).catch(() => reply(null)).finally(() => { pendingAttachments--; });
         break;
       }
       case 'outbound.sign': {
