@@ -717,9 +717,11 @@ test('caller instruction files enforce the inline text limits and fail startup w
     await assert.rejects(createCallerRuntime({ kind, agentId: 'test', config }), /operatorInstructionsFile .*instructions\.md.*ENOENT/);
   }
   assert.throws(() => callerOperatorInstructions({ operatorInstructionsFile: dir }), /regular file|EISDIR|EACCES/);
-  for (const text of ['', ' \n ', 'bad\0text', 'a'.repeat(65537), '가'.repeat(22000), Buffer.of(0xff)]) {
+  writeFileSync(file, Buffer.of(0xff));
+  assert.throws(() => callerOperatorInstructions(config), /operatorInstructionsFile .*instructions\.md.*valid UTF-8/);
+  for (const text of ['', ' \n ', 'bad\0text', 'a'.repeat(65537), '가'.repeat(22000)]) {
     writeFileSync(file, text);
-    assert.throws(() => callerOperatorInstructions(config), /operatorInstructionsFile .*instructions\.md.*(64 KiB|utf-8)/i);
+    assert.throws(() => callerOperatorInstructions(config), /operatorInstructionsFile .*instructions\.md.*64 KiB/);
   }
   const limit = 'é'.repeat(32768);
   writeFileSync(file, limit);

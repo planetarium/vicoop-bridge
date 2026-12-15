@@ -34,7 +34,12 @@ export function callerOperatorInstructions(config: OperatorInstructionOptions): 
         size += n;
       }
       if (size > MAX_INSTRUCTION_BYTES) throw new Error('operator instructions must be at most 64 KiB');
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size));
+      let text: string;
+      try {
+        text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size));
+      } catch {
+        throw new Error('operator instructions must be valid UTF-8');
+      }
       return OperatorInstructions.parse(text);
     } finally {
       closeSync(fd);
