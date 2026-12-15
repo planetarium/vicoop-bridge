@@ -36,6 +36,8 @@ export class FetchUriError extends Error {
 
 export interface FetchUriPolicy {
   enabled?: boolean;
+  // An empty list denies all origins. Check before DNS on every hop.
+  allowedOrigins?: readonly string[];
   timeoutMs?: number;
   maxRedirects?: number;
   // Test seam only. Production uses the pinned-IP HTTPS path so DNS cannot
@@ -188,6 +190,7 @@ async function validateUrlForFetch(
   url: URL,
   resolveHost: (hostname: string) => Promise<string[]>,
   signal: AbortSignal,
+  allowedOrigins?: readonly string[],
 ): Promise<string[]> {
   throwIfAborted(signal);
   if (url.protocol !== 'https:') {
@@ -195,6 +198,9 @@ async function validateUrlForFetch(
   }
   if (url.username || url.password) {
     throw new FetchUriError('fetch_blocked_host', 'file.uri must not include userinfo');
+  }
+  if (allowedOrigins && !allowedOrigins.includes(url.origin)) {
+    throw new FetchUriError('fetch_blocked_host', 'file.uri origin is not allowed');
   }
   let addresses: string[];
   try {
@@ -264,6 +270,7 @@ function fetchPinnedToAddress(url: URL, address: string, signal: AbortSignal): P
     };
     const req = https.request({
       protocol: 'https:',
+      agent: false, // Do not reuse a socket pinned by a different lookup.
       hostname: stripIpv6Brackets(url.hostname),
       port: url.port ? Number(url.port) : 443,
       path: `${url.pathname}${url.search}`,
@@ -283,12 +290,17 @@ function fetchPinnedToAddress(url: URL, address: string, signal: AbortSignal): P
       res.once('close', cleanupAbort);
       res.once('end', cleanupAbort);
       res.once('error', cleanupAbort);
-      const body = Readable.toWeb(res) as ReadableStream<Uint8Array>;
-      resolve(new Response(body, {
-        status: res.statusCode ?? 0,
-        statusText: res.statusMessage,
-        headers: headersFromIncoming(res.headers),
-      }));
+      try {
+        const status = res.statusCode ?? 0;
+        const noBody = status === 204 || status === 205 || status === 304;
+        if (noBody) res.destroy();
+        resolve(new Response(noBody ? null : Readable.toWeb(res) as ReadableStream<Uint8Array>, {
+          status, headers: headersFromIncoming(res.headers),
+        }));
+      } catch {
+        res.destroy();
+        reject(new FetchUriError('fetch_failed', 'Invalid file.uri response'));
+      }
     });
     req.on('error', (err) => {
       cleanupAbort();
@@ -356,7 +368,7 @@ export async function fetchUriToBytes(
   const timeout = makeTimeoutSignal(signal, timeoutMs);
   try {
     for (let redirects = 0; redirects <= maxRedirects; redirects++) {
-      const addresses = await validateUrlForFetch(current, resolveHost, timeout.signal);
+      const addresses = await validateUrlForFetch(current, resolveHost, timeout.signal, policy?.allowedOrigins);
       let res: Response;
       try {
         res = fetchImplForTest

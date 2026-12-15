@@ -570,8 +570,12 @@ async function runDaemon(parsed: Extract<CliArgs, { action: 'daemon' }>): Promis
   const parsedCard = raw ? AgentCard.parse(raw) : undefined;
   const cardRuntime = args.backends?.[args.backend as 'claude' | 'codex']?.caller_runtime;
   const agentCard = parsedCard && args.runtime === 'container'
-    ? callerRuntimeCard(parsedCard, args.backend, Boolean(args.card), Boolean(cardRuntime?.fileDelivery),
-      cardRuntime?.operations) : parsedCard;
+    ? callerRuntimeCard(parsedCard, args.backend, {
+      custom: Boolean(args.card),
+      fileDelivery: Boolean(cardRuntime?.fileDelivery),
+      operations: cardRuntime?.operations,
+      imageUrls: Boolean(cardRuntime?.imageUrlOrigins?.length),
+    }) : parsedCard;
 
   // Emit the resolved backend at startup so operators can verify which
   // backend the precedence chain picked (flag vs. config vs. default

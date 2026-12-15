@@ -2,7 +2,7 @@ import { OperationNames } from './operation-proposals.js';
 import { CallerFileDeliveryConfig, callerFilePendingBytes } from './caller-file-delivery.js';
 import { z } from 'zod';
 import { isAbsolute, posix } from 'node:path';
-import { CredentialProxyConfig } from './credential-proxy-config.js';
+import { CredentialProxyConfig, HttpsOrigin } from './credential-proxy-config.js';
 
 const OperatorInstructions = z.string().refine(value => value.trim().length > 0 &&
   !value.includes('\0') && Buffer.byteLength(value, 'utf8') <= 64 * 1024,
@@ -44,6 +44,8 @@ export const CallerRuntimeConfig = z
     }).strict()).max(16).default([])
       .refine(entries => new Set(entries.map(entry => entry.name)).size === entries.length, 'shared volume names must be unique')
       .refine(entries => new Set(entries.map(entry => entry.volume)).size === entries.length, 'shared volumes must be unique'),
+    imageUrlOrigins: z.array(HttpsOrigin.refine(origin => !origin.includes('*'),
+      'image URL origins cannot contain wildcards')).max(16).optional(),
     fileDelivery: CallerFileDeliveryConfig.optional(),
     operations: OperationNames.optional(),
     credentialProxy: CredentialProxyConfig.optional(),

@@ -148,7 +148,7 @@ export class CallerScopedBackend implements Backend {
     void work.finally(() => this.active.delete(work)).catch(() => {});
     return work;
   }
-  private validate(task: TaskAssignFrame): string {
+  private validateScope(task: TaskAssignFrame): string {
     const scope = ExecutionScopeV1.parse(task.executionScope),
       caller = task.caller;
     const tuple = parseFederatedPrincipal(scope.principalId);
@@ -167,50 +167,53 @@ export class CallerScopedBackend implements Backend {
       throw new Error(
         'scope does not match authenticated caller, agent and execution',
       );
-    const managed = new Set(task.managedInputIndices);
-    if (managed.size > 16) throw new Error('Too many managed input files');
-    if (
-      (task.requestedExtensions ?? []).includes(OPENAI_COMPAT_EXTENSION_URI) ||
-      (task.message.extensions ?? []).includes(OPENAI_COMPAT_EXTENSION_URI) ||
-      task.message.metadata?.[OPENAI_COMPAT_EXTENSION_URI] !== undefined ||
-      task.message.parts.some(
-        (p, index) => p.kind === 'data' || (p.kind === 'file' && !p.file.bytes && !(p.file.uri && managed.has(index))),
-      )
-    )
-      throw new Error(
-        'container requires plain A2A text or inline files; caller tools and URI inputs are unsupported',
-      );
-    if (task.requestedExtensions?.includes(TRACEABILITY_EXTENSION_URI) ||
-        task.message.extensions?.includes(TRACEABILITY_EXTENSION_URI))
-      throw new Error('traceability output is unsupported in caller containers');
-    for (const part of task.message.parts) {
-      if (part.kind !== 'file') continue;
-      const mime = part.file.mimeType ?? '';
-      if ((!INPUT_IMAGE_MIME.has(mime) && !(this.pool.kind === 'claude' && mime === 'application/pdf')) ||
-          (part.file.bytes && decodedBase64Size(part.file.bytes) > INPUT_FILE_MAX_BYTES))
-        throw new Error('unsupported caller-runtime file MIME or size');
-    }
     return scope.id;
   }
-  // Only the bridge can mark these indices after validating a reservation.
-  // Fetch after scheduler admission, before allocating or modifying a container.
-  private async resolveInputs(task: TaskAssignFrame, emit: Emit, signal: AbortSignal) {
-    if (!task.managedInputIndices?.length) return task;
-    const parts = task.message.parts.slice();
-    try {
-      const readInput = managedDelivery.getStore()?.readInput;
-      if (!readInput) throw new Error('Missing managed input reader');
-      for (const index of task.managedInputIndices) {
-        const part = parts[index];
-        if (part?.kind !== 'file' || !part.file.uri) throw new Error('Invalid managed input');
-        const file = await fetchUriToBytes(await readInput(index, signal), part.file.mimeType, undefined, signal);
-        parts[index] = { kind: 'file', file: { ...file, name: part.file.name } };
-      }
-    } catch {
-      this.fail(task, emit, 'invalid_attachment', 'Could not read managed input');
-      return undefined;
+  private validAttachments(task: TaskAssignFrame): boolean {
+    const managed = new Set(task.managedInputIndices);
+    if (managed.size !== (task.managedInputIndices?.length ?? 0)) return false;
+    for (const index of managed) {
+      const part = task.message.parts[index];
+      if (part?.kind !== 'file' || !part.file.uri) return false;
     }
-    return { ...task, message: { ...task.message, parts } };
+    let downloads = 0;
+    for (const [index, part] of task.message.parts.entries()) {
+      if (part.kind !== 'file') continue;
+      const { bytes, uri, mimeType } = part.file;
+      const external = uri !== undefined && !managed.has(index);
+      const allowedPdf = this.pool.kind === 'claude' && !external && mimeType === 'application/pdf';
+      if (!allowedPdf && !INPUT_IMAGE_MIME.has(mimeType ?? '')) return false;
+      if (uri !== undefined) {
+        if (!uri || bytes !== undefined || ++downloads > 16) return false;
+      } else if (!bytes || decodedBase64Size(bytes) > INPUT_FILE_MAX_BYTES) return false;
+    }
+    return true;
+  }
+  // Resolve only after admission. A bridge-marked input always needs a fresh
+  // reservation URL, even when the original URL matches an external origin.
+  private async resolveInputs(task: TaskAssignFrame, emit: Emit, signal: AbortSignal) {
+    const { managedInputIndices, ...assignment } = task;
+    const parts = task.message.parts.slice();
+    const readInput = managedDelivery.getStore()?.readInput;
+    for (const [index, part] of parts.entries()) {
+      if (part.kind !== 'file' || !part.file.uri) continue;
+      const managed = managedInputIndices?.includes(index);
+      try {
+        signal.throwIfAborted();
+        const uri = managed ? await readInput?.(index, signal) : part.file.uri;
+        if (!uri) throw new Error('Missing managed input URL');
+        const policy = managed ? undefined : { allowedOrigins: this.pool.options.imageUrlOrigins ?? [] };
+        const file = await fetchUriToBytes(uri, part.file.mimeType, policy, signal);
+        parts[index] = { kind: 'file', file: { ...file, name: part.file.name } };
+      } catch {
+        // Neither transport errors nor connector responses are safe to log.
+        signal.throwIfAborted();
+        this.fail(task, emit, 'invalid_attachment', managed
+          ? 'Could not read managed input' : 'Could not read image from an allowed HTTPS origin');
+        return undefined;
+      }
+    }
+    return { ...assignment, message: { ...task.message, parts } };
   }
   private fail(
     task: TaskAssignFrame,
@@ -227,14 +230,29 @@ export class CallerScopedBackend implements Backend {
   ): Promise<void> {
     let id: string;
     try {
-      id = this.validate(task);
+      id = this.validateScope(task);
     } catch {
       this.fail(
         task,
         emit,
         'caller_scope_required',
-        'Invalid scope or unsupported container request',
+        'Invalid caller or execution scope',
       );
+      return;
+    }
+    if (
+      task.requestedExtensions?.includes(OPENAI_COMPAT_EXTENSION_URI) ||
+      task.message.extensions?.includes(OPENAI_COMPAT_EXTENSION_URI) ||
+      task.message.metadata?.[OPENAI_COMPAT_EXTENSION_URI] !== undefined ||
+      task.requestedExtensions?.includes(TRACEABILITY_EXTENSION_URI) ||
+      task.message.extensions?.includes(TRACEABILITY_EXTENSION_URI) ||
+      task.message.parts.some(part => part.kind === 'data')
+    ) {
+      this.fail(task, emit, 'invalid_input', 'Unsupported container input or extension');
+      return;
+    }
+    if (!this.validAttachments(task)) {
+      this.fail(task, emit, 'invalid_attachment', 'Invalid or unsupported container attachment');
       return;
     }
     if (this.stopped || signal.aborted) {
@@ -323,8 +341,10 @@ export class CallerScopedBackend implements Backend {
         );
         return;
       }
-      const resolved = task.managedInputIndices?.length ? await this.resolveInputs(task, emit, controller.signal) : task;
+      phase = 'input';
+      const resolved = await this.resolveInputs(task, emit, controller.signal);
       if (!resolved) return;
+      controller.signal.throwIfAborted();
       task = resolved;
       phase = 'allocation';
       resuming = entry.recovered && !entry.worker;
@@ -573,8 +593,10 @@ export class CallerScopedBackend implements Backend {
         this.fail(task, emit, 'runtime_capacity', 'Caller conversation capacity reached');
         return;
       }
-      const resolved = task.managedInputIndices?.length ? await this.resolveInputs(task, emit, controller.signal) : task;
+      phase = 'input';
+      const resolved = await this.resolveInputs(task, emit, controller.signal);
       if (!resolved) return;
+      controller.signal.throwIfAborted();
       task = resolved;
       phase = 'allocation';
       acquired = true; // Persisted context intent determines what cleanup may touch.
