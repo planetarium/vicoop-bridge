@@ -15,6 +15,8 @@ import { CallerRuntimeStore, scopeDigest } from './caller-runtime-store.js';
 import { openCallerDatabase } from './caller-runtime-sqlite.js';
 import type { AsyncDockerRun } from './docker-command.js';
 import { createLogger } from './logger.js';
+import { readConfig } from './config.js';
+import { mergeClientArgs } from './cli-args.js';
 
 const image = `sha256:${'a'.repeat(64)}`;
 const success = (stdout = '') => ({ stdout, stderr: '', exitCode: 0 });
@@ -472,6 +474,43 @@ test('explicit empty or malformed image references cannot fall back to building'
     assert.equal(f.auth(), 0);
     assert.deepEqual(f.calls, []);
   }
+});
+
+test('Codex caller settings survive init and daemon config loading but require container mode', async t => {
+  const f = await fixture(t);
+  const settings = { features: { image_generation: false }, skills: { bundled: { enabled: false } } };
+  await writeFile(f.path, JSON.stringify({ ...f.original, backends: { codex: { settings } } }));
+  await runCallerContainerInit({ ...f.options, kind: 'codex', image });
+  const config = readConfig(f.path)!;
+  const daemon = mergeClientArgs({}, config);
+  assert.ok(daemon.ok);
+  assert.deepEqual(daemon.args.backends?.codex?.settings, settings);
+  const host = mergeClientArgs({ runtime: 'host' }, config);
+  assert.ok(!host.ok);
+  assert.match(host.errors.join(' '), /backends.codex.settings requires runtime container/);
+  assert.ok(mergeClientArgs({ backend: 'claude' }, config).ok);
+});
+
+test('Codex rejects unsupported settings at init and daemon startup without logging their contents', async t => {
+  const f = await fixture(t);
+  const invalid = (e: unknown) => e instanceof Error && e.message.includes('backends.codex.settings') &&
+    !e.message.includes('OPERATOR_SECRET');
+  for (const settings of [
+    null, [], false, { env: { API_KEY: 'OPERATOR_SECRET' } },
+    { features: { image_generation: true } }, { features: { image_generation: 'false' } },
+    { features: { image_generation: false, multi_agent: false } },
+    { skills: { bundled: { enabled: true } } }, { skills: { bundled: {} } },
+    { skills: { bundled: { enabled: false, extra: false } } },
+    { skills: { bundled: { enabled: false }, config: [] } },
+  ]) {
+    const original = { ...f.original, backends: { codex: { settings } } };
+    await writeFile(f.path, JSON.stringify(original));
+    await assert.rejects(runCallerContainerInit({ ...f.options, kind: 'codex', image }), invalid);
+    assert.throws(() => readConfig(f.path), invalid);
+    assert.deepEqual(await f.read(), original);
+  }
+  assert.equal(f.auth(), 0);
+  assert.deepEqual(f.calls, []);
 });
 
 test('unsafe operator Claude settings fail init before authentication or Docker', async (t) => {

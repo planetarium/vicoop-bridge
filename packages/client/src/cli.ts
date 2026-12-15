@@ -447,7 +447,7 @@ async function pickBackend(name: string, args: Args): Promise<PickedBackend> {
       if (args.runtime === 'container') {
         if (args.cwd || args.runtimeName) throw new Error('container owns its workspace and runtime names');
         const backend = await createCallerRuntime({kind:'codex',agentId:args.agentId,
-          config:backends.codex?.caller_runtime,codex:{
+          config:backends.codex?.caller_runtime,codexSettings:backends.codex?.settings,codex:{
             appServerArgs:callerCodexArgs(),
             identity:deriveIdentity(args.agentId,args.server) ?? undefined,
             approvalDecision:backends.codex?.approval_decision as ApprovalDecision | undefined,

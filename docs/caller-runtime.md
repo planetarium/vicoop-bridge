@@ -508,6 +508,35 @@ daemon and inspect the Docker resources, then restore their original state
 database or explicitly remove the orphan resources. Orphans are not managed by
 `container remove` because they have no committed scope record.
 
+For Codex caller containers, set `backends.codex.settings` to disable the
+built-in image generation tool, all bundled skills, or both. For example, an
+agent that uses a local ComfyUI service can use this configuration fragment.
+
+```json
+{
+  "backends": {
+    "codex": {
+      "settings": {
+        "features": { "image_generation": false },
+        "skills": { "bundled": { "enabled": false } }
+      }
+    }
+  }
+}
+```
+
+Both keys are optional. Omit a key to keep the Codex default. Only the literal
+boolean `false` is accepted for each key. Unknown settings and other values
+fail `container init codex` and daemon startup. The active Codex backend
+requires `runtime: "container"` to use these settings.
+
+Restart the daemon after changing these settings. The bridge applies them
+to every caller's Codex app-server process at launch, including on resumed
+conversations. No image rebuild or `container recreate` is needed. Disabling
+bundled skills affects the entire built-in collection, including `imagegen`.
+These settings do not restrict shell commands, operator-installed skills or
+access to external services.
+
 Claude caller settings use an allowlist: `model` (Claude model IDs or
 sonnet/opus/haiku, optionally suffixed with `[1m]`), `effortLevel` (low/medium/high/max), `alwaysThinkingEnabled`
 (boolean), `sandbox.enabled`/`sandbox.failIfUnavailable` (booleans), and
