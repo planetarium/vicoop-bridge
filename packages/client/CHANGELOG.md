@@ -1,5 +1,12 @@
 # @vicoop-bridge/client
 
+## 0.57.0
+
+### Minor Changes
+
+- ff014ce: Set `caller_runtime.operatorInstructionsFile` to load Claude or Codex container instructions from a UTF-8 file when the daemon starts.
+- fe6670b: Allow operators to disable Codex image generation and bundled skills in caller containers through `backends.codex.settings` with a daemon restart.
+
 ## 0.56.0
 
 ### Minor Changes
