@@ -41,6 +41,7 @@ export async function createCallerRuntime(args: {
 }): Promise<CallerScopedBackend> {
   const config = CallerRuntimeConfig.parse(args.config);
   assertCallerRuntimeBackend(args.kind, config);
+  const operatorInstructions = callerOperatorInstructions(config);
   const claudeCredential =
     args.kind === 'claude' ? createClaudeCredentialReader() : undefined;
   const codexCredential =
@@ -144,7 +145,7 @@ export async function createCallerRuntime(args: {
         ? 'This conversation has its own persistent /workspace and backend session storage. Other conversations have separate writable workspaces. The caller’s previous shared workspace is available read-only at /caller-workspace; copy required files into /workspace before modifying them. Shared source assets under /shared are read-only. Write deliverables in /workspace/output.'
         : undefined;
       const proxyInstructions = config.credentialProxy ? 'Host-proxied services are available in VICOOP_CREDENTIAL_PROXY (JSON). Each service provides url, token, origins, socketPath and fetchModule. Import createProxyFetch from fetchModule to use an original JavaScript SDK with its custom fetch option. Do not persist execution tokens or endpoint paths: they expire when this execution ends. For gh use a temporary GH_CONFIG_DIR with http_unix_socket set to the GitHub service socketPath and GH_TOKEN set to its token. The proxy does not approve paid operations or retry requests.' : undefined;
-      const appendPrompt = [callerOperatorInstructions(config), workspaceInstructions, proxyInstructions].filter(Boolean).join('\n\n');
+      const appendPrompt = [operatorInstructions, workspaceInstructions, proxyInstructions].filter(Boolean).join('\n\n');
       const worker =
         args.kind === 'claude'
           ? createClaudeBackend({
@@ -171,7 +172,7 @@ export async function createCallerRuntime(args: {
                 appServerArgs: codexProviderAppServerArgs(codexSelected),
                 readCodexConfigToml: async () => `model=${JSON.stringify(providerModel)}`,
               } : {}),
-              operatorInstructions: callerOperatorInstructions(config),
+              operatorInstructions,
               runtimeInstructions: [workspaceInstructions, proxyInstructions].filter(Boolean).join('\n\n') || undefined,
               cwd: '/workspace',
               sandboxMode: 'danger-full-access',

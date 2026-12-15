@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -25,6 +25,9 @@ const docker = async (args: string[]) => {
 const claudeFixture = String.raw`#!/usr/local/bin/node
 const fs = require('fs'), crypto = require('crypto');
 (async () => {
+ const index = process.argv.indexOf('--append-system-prompt-file');
+ const prompt = index < 0 ? process.argv[process.argv.indexOf('--append-system-prompt') + 1] : fs.readFileSync(process.argv[index + 1], 'utf8');
+ fs.appendFileSync('/workspace/policies', prompt.match(/POLICY_V\d+/)[0] + '\n');
  const resume = process.argv.indexOf('--resume');
  const session = process.argv[(resume < 0 ? process.argv.indexOf('--session-id') : resume) + 1];
  fs.appendFileSync('/workspace/conversations', (resume < 0 ? 'start ' : 'resume ') + session + '\n');
@@ -46,6 +49,7 @@ require('readline').createInterface({input:process.stdin}).on('line', line => {
  if (method === 'initialize') send({id,result:{userAgent:'idle-fixture',codexHome:'/data/sessions/codex',platformFamily:'unix',platformOs:'linux'}});
  else if (method === 'account/login/start') send({id,result:{type:'apiKey'}});
  else if (method === 'thread/start' || method === 'thread/resume') {
+  if (method === 'thread/start') fs.appendFileSync('/workspace/policies', params.developerInstructions.match(/POLICY_V\d+/)[0] + '\n');
   thread = method === 'thread/start' ? crypto.randomUUID() : params.threadId;
   fs.appendFileSync('/workspace/conversations', (method === 'thread/start' ? 'start ' : 'resume ') + thread + '\n');
   send({id,result:{thread:{id:thread}}});
@@ -71,7 +75,10 @@ for (const kind of ['claude', 'codex'] as const) {
     const sessionMarker = `/data/sessions/${kind}/marker`, sessionSentinel = randomUUID();
     const shared = `idle-shared-${randomUUID()}`, storagePool = `idle-storage-${randomUUID()}`;
     const image = await docker(['image', 'inspect', '--format', '{{.Id}}', imageRef!]);
+    const operatorInstructionsFile = join(directory, 'instructions.md');
+    await writeFile(operatorInstructionsFile, 'POLICY_V1');
     const options = CallerRuntimeConfig.parse({
+      operatorInstructionsFile,
       image, stateDirectory: join(directory, 'state'), idleTimeoutMs: 2000, maxScopes: 2,
       sharedVolumes: [{ name: 'materials', volume: shared }],
       ...(kind === 'claude' ? { fileDelivery: { allowedRoots: ['/workspace/output'] } } : {}),
@@ -91,6 +98,8 @@ for (const kind of ['claude', 'codex'] as const) {
       const startBackend = () => createCallerRuntime({ kind, agentId, config: options,
         claude: { command: '/workspace/fixture-cli' }, codex: { command: '/workspace/fixture-cli' } });
       backend = await startBackend();
+      // Even a newly created worker sees the startup text until daemon restart.
+      await writeFile(operatorInstructionsFile, 'POLICY_V2');
       const container = await backend.pool.acquire(id, undefined, principal);
       const other = await backend.pool.acquire(bob, undefined, 'bob');
       // Seed once outside the CLI fixtures: a later task must not repair lost
@@ -156,6 +165,9 @@ for (const kind of ['claude', 'codex'] as const) {
       await backend.close();
       backend = await startBackend();
       assert.match(JSON.stringify(await run()), /conversationReset/);
+      const policies = (await docker(['exec', container.name, 'cat', '/workspace/policies'])).split('\n');
+      // Claude stages on every turn. Codex reuses the first thread's policy on resume.
+      assert.deepEqual(policies, [...Array(kind === 'claude' ? 4 : 3).fill('POLICY_V1'), 'POLICY_V2']);
       const conversations = (await docker(['exec', container.name, 'cat', '/workspace/conversations'])).split('\n').map(line => line.split(' '));
       assert.deepEqual(conversations.map(line => line[0]), ['start', 'resume', 'start', 'start', 'start']);
       assert.equal(conversations[0][1], conversations[1][1]);
