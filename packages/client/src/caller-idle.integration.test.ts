@@ -39,6 +39,9 @@ const fs = require('fs'), crypto = require('crypto');
 `;
 const codexFixture = String.raw`#!/usr/local/bin/node
 const fs = require('fs'), crypto = require('crypto');
+for (const override of ['features.image_generation=false', 'skills.bundled.enabled=false']) {
+ if (process.argv[process.argv.indexOf(override) - 1] !== '-c') process.exit(8);
+}
 const send = data => console.log(JSON.stringify(data));
 let thread;
 require('readline').createInterface({input:process.stdin}).on('line', line => {
@@ -89,6 +92,7 @@ for (const kind of ['claude', 'codex'] as const) {
       await docker(['volume', 'create', shared]);
       if (storageImage) await docker(['volume', 'create', '--label', 'vicoop.component=caller-storage-pool', storagePool]);
       const startBackend = () => createCallerRuntime({ kind, agentId, config: options,
+        codexSettings: kind === 'codex' ? { features: { image_generation: false }, skills: { bundled: { enabled: false } } } : undefined,
         claude: { command: '/workspace/fixture-cli' }, codex: { command: '/workspace/fixture-cli' } });
       backend = await startBackend();
       const container = await backend.pool.acquire(id, undefined, principal);

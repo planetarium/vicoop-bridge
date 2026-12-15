@@ -9,7 +9,27 @@ import {once} from 'node:events';
 import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {createCodexAuthBroker,createCodexCredentialReader,loadCodexModelCatalog,isSupportedCodexBrokerVersion} from './codex-auth-broker.js';
+import {codexCallerAppServerArgs,createCodexAuthBroker,createCodexCredentialReader,loadCodexModelCatalog,isSupportedCodexBrokerVersion} from './codex-auth-broker.js';
+
+test('Codex caller overrides preserve provider arguments and disable only the selected features', () => {
+  const defaults = Object.freeze(['app-server', '-c', 'model="host-model"']);
+  const image = { features: { image_generation: false } } as const;
+  const skills = { skills: { bundled: { enabled: false } } } as const;
+  const imageArgs = ['-c', 'features.image_generation=false'];
+  const skillsArgs = ['-c', 'skills.bundled.enabled=false'];
+  const key = { kind: 'api-key', secret: 'fixture' } as const;
+  assert.deepEqual(codexCallerAppServerArgs(key, defaults), defaults);
+  assert.deepEqual(codexCallerAppServerArgs(key, undefined, image), ['app-server', ...imageArgs]);
+  assert.deepEqual(codexCallerAppServerArgs({ ...key, kind: 'oauth' }, defaults, skills),
+    [...defaults, ...skillsArgs]);
+  const both = { ...image, ...skills };
+  assert.deepEqual(codexCallerAppServerArgs({ ...key, azureModel: 'gpt-test' }, defaults, both),
+    ['app-server', '-c', 'model="gpt-test"', ...imageArgs, ...skillsArgs]);
+  const responsesProvider = { endpoint: 'https://example.test', model: 'custom' };
+  assert.deepEqual(codexCallerAppServerArgs({ ...key, responsesProvider }, defaults, both),
+    ['app-server', '-c', 'model="custom"', '-c', 'features.multi_agent=false', '-c', 'web_search="disabled"',
+      ...imageArgs, ...skillsArgs]);
+});
 
 test('OAuth catalog uses host authentication and disables unsupported transports',async()=>{
  const credential=()=>({kind:'oauth' as const,secret:'host-secret',accountId:'account'});

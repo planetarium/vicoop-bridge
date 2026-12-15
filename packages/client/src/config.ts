@@ -1,5 +1,6 @@
 import { ClaudeSendFileConfig } from './send-file-config.js';
 import { CallerRuntimeConfig, assertCallerRuntimeBackend } from './caller-runtime-config.js';
+import { parseCodexCallerSettings, type CodexCallerSettings } from './codex-caller-settings.js';
 import type { z } from 'zod';
 // Single source of truth for the `vicoop-client` daemon: a JSON config file
 // living under the client's canonical home directory (see resolveConfigDir).
@@ -165,6 +166,7 @@ export interface ClaudeBackendConfig {
 }
 
 export interface CodexBackendConfig {
+  settings?: CodexCallerSettings;
   cwd?: string;
   sandbox_mode?: string;
   /** What to answer when codex requests user approval. Default `decline`. */
@@ -378,6 +380,7 @@ function normalizeConfig(raw: Record<string, unknown>): ClientConfig {
     const codexRaw = asRecord(backends.codex);
     if (codexRaw) {
       const cwd = asString(codexRaw.cwd);
+      const settings = parseCodexCallerSettings(codexRaw.settings);
       const sandbox = asString(codexRaw.sandbox_mode);
       const validSandbox =
         sandbox && KNOWN_CODEX_SANDBOX_MODES.has(sandbox) ? sandbox : undefined;
@@ -391,9 +394,10 @@ function normalizeConfig(raw: Record<string, unknown>): ClientConfig {
       if (callerRuntime) assertCallerRuntimeBackend('codex', callerRuntime);
       const runtimeName = asString(codexRaw.runtime_name);
       const retryStalled = asBoolean(codexRaw.retry_stalled_tool_call);
-      if (cwd || validSandbox || validApproval || runtime || runtimeName || callerRuntime || retryStalled !== undefined) {
+      if (cwd || settings || validSandbox || validApproval || runtime || runtimeName || callerRuntime || retryStalled !== undefined) {
         out.codex = {};
         if (cwd) out.codex.cwd = cwd;
+        if (settings) out.codex.settings = settings;
         if (validSandbox) out.codex.sandbox_mode = validSandbox;
         if (validApproval) out.codex.approval_decision = validApproval;
         if (retryStalled !== undefined) out.codex.retry_stalled_tool_call = retryStalled;

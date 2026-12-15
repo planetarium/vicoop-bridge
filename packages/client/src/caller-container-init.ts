@@ -7,6 +7,7 @@ import { assertCallerRuntimeVersion } from './caller-runtime-version.js';
 import { CALLER_IMAGE_FILES } from './caller-image-assets.js';
 import { prepareCallerStorage, type StorageInitOptions } from './caller-storage-init.js';
 import { CallerRuntimeConfig, assertCallerRuntimeBackend } from './caller-runtime-config.js';
+import { parseCodexCallerSettings } from './codex-caller-settings.js';
 import { CallerRuntimeStore } from './caller-runtime-store.js';
 import {
   createClaudeCredentialReader,
@@ -87,6 +88,7 @@ export async function runCallerContainerInit(
         ? undefined
         : object.parse(backend.settings),
     );
+  if (opts.kind === 'codex') parseCodexCallerSettings(backend.settings);
   if (opts.image !== undefined && (!opts.image || opts.image.startsWith('-') || /\s/.test(opts.image)))
     throw new Error('invalid image reference');
   if (opts.rebuild && opts.image !== undefined)

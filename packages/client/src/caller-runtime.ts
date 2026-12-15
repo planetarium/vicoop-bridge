@@ -18,8 +18,9 @@ import { createClaudeBrokerSpawn } from './claude-broker-spawn.js';
 import {
   createCodexCredentialReader,
   createCodexAuthBroker,
-  codexProviderAppServerArgs,
+  codexCallerAppServerArgs,
 } from './codex-auth-broker.js';
+import type { CodexCallerSettings } from './codex-caller-settings.js';
 import { createExecutionBrokerSpawn } from './execution-broker-spawn.js';
 import {
   createClaudeBackend,
@@ -38,6 +39,7 @@ export async function createCallerRuntime(args: {
   config: unknown;
   claude?: ClaudeBackendOptions;
   codex?: CodexBackendOptions;
+  codexSettings?: CodexCallerSettings;
 }): Promise<CallerScopedBackend> {
   const config = CallerRuntimeConfig.parse(args.config);
   assertCallerRuntimeBackend(args.kind, config);
@@ -48,6 +50,9 @@ export async function createCallerRuntime(args: {
   const selected = await (claudeCredential ?? codexCredential)!();
   const codexSelected = codexCredential ? await codexCredential() : undefined;
   const providerModel = codexSelected?.responsesProvider?.model ?? codexSelected?.azureModel;
+  const codexArgs = args.kind === 'codex'
+    ? codexCallerAppServerArgs(codexSelected, args.codex?.appServerArgs, args.codexSettings)
+    : undefined;
   const claudeSettings = args.kind === 'claude' ? selectClaudeCallerSettings(args.claude?.settings) : undefined;
   const catalog = codexCredential ? createCodexModelCatalogCache(codexCredential) : undefined;
   const pool = new DockerCallerRuntimePool(args.kind, config, args.agentId);
@@ -167,8 +172,8 @@ export async function createCallerRuntime(args: {
               ...args.codex,
               fetchUriPolicy: { enabled: false },
               functionFileDelivery: codexSelected?.responsesProvider && fileDelivery ? fileDelivery : undefined,
+              appServerArgs: codexArgs,
               ...(providerModel ? {
-                appServerArgs: codexProviderAppServerArgs(codexSelected),
                 readCodexConfigToml: async () => `model=${JSON.stringify(providerModel)}`,
               } : {}),
               operatorInstructions: callerOperatorInstructions(config),

@@ -410,6 +410,8 @@ export function mergeClientArgs(
   // overlay are silently dropped above by the active-backend-scoped
   // lookup, which is the correct behaviour for that source.
   const errors: string[] = [];
+  if (backend === 'codex' && backends.codex?.settings !== undefined && resolved.runtime !== 'container')
+    errors.push('backends.codex.settings requires runtime container');
   const callerOptions = backend === 'claude' || backend === 'codex' ? resolved.backends?.[backend]?.caller_runtime : undefined;
   if (resolved.runtime !== 'container' && (callerOptions?.operatorInstructions !== undefined || callerOptions?.systemPrompt !== undefined || callerOptions?.sharedBinds?.length))
     errors.push('caller_runtime.sharedBinds, operatorInstructions and systemPrompt require runtime container');

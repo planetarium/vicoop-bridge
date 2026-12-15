@@ -1,4 +1,5 @@
 import semver from 'semver';
+import { parseCodexCallerSettings, type CodexCallerSettings } from './codex-caller-settings.js';
 import { BACKENDS_MANIFEST } from './backends-manifest.js';
 import { readFileSync, existsSync } from 'node:fs';
 import { validateHeaderName } from 'node:http';
@@ -94,6 +95,22 @@ export function codexProviderAppServerArgs(credential?: CodexCredential): string
   const args = ['app-server', '-c', `model=${JSON.stringify(model)}`];
   if (credential?.responsesProvider)
     args.push('-c', 'features.multi_agent=false', '-c', 'web_search="disabled"');
+  return args;
+}
+
+// Apply the operator's restrictions on every app-server launch, including
+// resumes. Only fixed CLI overrides can cross this boundary.
+export function codexCallerAppServerArgs(
+  credential?: CodexCredential,
+  defaults: readonly string[] = ['app-server'],
+  settings?: CodexCallerSettings,
+): string[] {
+  const selected = parseCodexCallerSettings(settings);
+  const args = codexProviderAppServerArgs(credential) ?? [...defaults];
+  if (selected?.features?.image_generation === false)
+    args.push('-c', 'features.image_generation=false');
+  if (selected?.skills?.bundled.enabled === false)
+    args.push('-c', 'skills.bundled.enabled=false');
   return args;
 }
 
