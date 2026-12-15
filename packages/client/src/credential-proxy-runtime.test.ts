@@ -21,6 +21,16 @@ for(const mode of ['local','docker-claude','docker-codex'] as const) test(`crede
   const calls:string[]=[];
   const upstream=createServer(async(req,res)=>{
     calls.push(req.method+' '+req.url);
+    if (req.url?.startsWith('/local/')) {
+      for (const header of ['authorization', 'x-api-key', 'cookie', 'x-vicoop-proxy-token', 'x-vicoop-target-url']) {
+        assert.equal(req.headers[header], undefined);
+      }
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      res.setHeader('x-result', 'local');
+      res.end(req.method + ' ' + req.url + ':' + Buffer.concat(chunks).toString());
+      return;
+    }
     assert.equal(req.headers.authorization,'Bearer host-fixture-service-key');
     if(req.url==='/large') {
       let received=0;
@@ -38,7 +48,10 @@ for(const mode of ['local','docker-claude','docker-codex'] as const) test(`crede
   upstream.listen(0,'127.0.0.1');await once(upstream,'listening');
   const port=(upstream.address() as {port:number}).port;
   process.env.VB_RUNTIME_PROXY_FIXTURE='host-fixture-service-key';
-  const config=CredentialProxyConfig.parse({services:[{name:'github',origins:['https://api.github.com'],credential:{env:'VB_RUNTIME_PROXY_FIXTURE'},header:'Authorization',prefix:'Bearer '}]});
+  const config=CredentialProxyConfig.parse({services:[
+    {name:'github',origins:['https://api.github.com'],credential:{env:'VB_RUNTIME_PROXY_FIXTURE'},header:'Authorization',prefix:'Bearer '},
+    {name:'comfy',auth:'none',origins:['http://127.0.0.1:'+port]},
+  ]});
   const container='vicoop-proxy-test-'+randomUUID();
   const docker=async(args:string[])=>{const r=await runDockerCommand(args);assert.equal(r.exitCode,0,r.stderr);return r.stdout.trim();};
   const tokens:string[]=[];
@@ -47,7 +60,10 @@ for(const mode of ['local','docker-claude','docker-codex'] as const) test(`crede
     ...(mode==='local'?{spawnImpl:localSpawn}:{}),
     createBroker:()=>createClaudeAuthBroker({credential:()=>({kind:'api-key',secret:'unused-host-model-key'})}),
     createServiceProxies:()=>{
-      const p=createCredentialProxies(config,90000,((url:URL,opts:object)=>request({...opts,host:'127.0.0.1',port,path:url.pathname+url.search})) as any);
+      const p=createCredentialProxies(config,90000,((url:URL,opts:object)=>{
+        assert.equal(url.protocol, 'https:', 'loopback requests must use the real HTTP transport');
+        return request({...opts,host:'127.0.0.1',port,path:url.pathname+url.search});
+      }) as any);
       tokens.push(p[0].token);return p;
     },
   });
@@ -61,6 +77,22 @@ for(const mode of ['local','docker-claude','docker-codex'] as const) test(`crede
           assert.ok(!JSON.stringify(process.env).includes('host-fixture-service-key'));
           assert.equal(process.env.VB_RUNTIME_PROXY_FIXTURE,undefined);
           const {createProxyFetch}=await import(s.fetchModule);
+          const local = services.comfy, origin = local.origins[0];
+          const headers = {authorization:'Bearer '+local.token, cookie:'ignored', 'x-api-key':'ignored'};
+          const wrong = await fetch(local.url+'/local/view',{headers:{authorization:'Bearer '+s.token}});
+          assert.equal(wrong.status,401);await wrong.text();
+          for (const target of ['http://localhost:${port}','http://127.0.0.1:1', 'https://127.0.0.1:${port}']) {
+            const denied = await fetch(local.url,{headers:{...headers,'x-vicoop-target-url':target+'/local/view'}});
+            assert.equal(denied.status,403);await denied.text();
+          }
+          const submitted = await fetch(local.url+'/local/prompt',{method:'POST',headers,body:'job'});
+          assert.equal(submitted.headers.get('x-result'),'local');
+          assert.equal(await submitted.text(),'POST /local/prompt:job');
+          const history = await fetch(local.url,{headers:{'x-vicoop-proxy-token':local.token,
+            'x-vicoop-target-url':origin+'/local/history/1'}});
+          assert.equal(await history.text(),'GET /local/history/1:');
+          const view = await createProxyFetch(local)(origin+'/local/view?id=1');
+          assert.equal(await view.text(),'GET /local/view?id=1:');
           if(${execution}>0) {
             const stale=await fetch(s.url+'/user',{headers:{authorization:'Bearer '+${JSON.stringify(tokens.at(-1) ?? '')}}});
             assert.equal(stale.status,401);await stale.text();
@@ -100,6 +132,8 @@ for(const mode of ['local','docker-claude','docker-codex'] as const) test(`crede
       else await docker(['exec',container,'/usr/local/bin/node','-e',`if(require('fs').existsSync(${JSON.stringify(paths.socketPath)}))process.exit(1)`]);
     }
     assert.notEqual(tokens[0],tokens[1]);assert.ok(calls.length>=4);
+    const localCalls = ['POST /local/prompt', 'GET /local/history/1', 'GET /local/view?id=1'];
+    assert.deepEqual(calls.filter(c => c.includes('/local/')), [...localCalls, ...localCalls]);
   } finally {
     adapter.close();upstream.closeAllConnections();await new Promise<void>(r=>upstream.close(()=>r()));
     if(mode!=='local')await runDockerCommand(['rm','--force',container]);

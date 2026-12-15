@@ -1,4 +1,4 @@
-import { createServer, type IncomingHttpHeaders, type IncomingMessage } from 'node:http';
+import { createServer, request as httpRequest, type IncomingHttpHeaders, type IncomingMessage } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { connect } from 'node:net';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { once } from 'node:events';
 import type { Duplex } from 'node:stream';
-import type { CredentialProxyOptions } from './credential-proxy-config.js';
+import semver from 'semver';
+import { isLoopbackHttp, type CredentialProxyOptions } from './credential-proxy-config.js';
 
 const hopHeaders = ['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
   'te', 'trailer', 'transfer-encoding', 'upgrade'];
@@ -19,7 +20,8 @@ function cleanHeaders(input: IncomingHttpHeaders): IncomingHttpHeaders {
   return headers;
 }
 
-function readCredential(source: CredentialProxyOptions['services'][number]['credential']): string {
+type CredentialService = Extract<CredentialProxyOptions['services'][number], { auth?: undefined }>;
+function readCredential(source: CredentialService['credential']): string {
   let value: string | undefined;
   if ('env' in source) value = process.env[source.env];
   else {
@@ -48,7 +50,7 @@ export interface ServiceProxy {
 
 /** All brokers are private to one execution. No host TCP listener or mount. */
 export function createCredentialProxies(config: CredentialProxyOptions, ttlMs: number,
-  // Test-only upstream transport override, never supplied by runtime configuration.
+  // Test-only HTTPS transport override, never supplied by runtime configuration.
   transport?: typeof httpsRequest,
 ): ServiceProxy[] {
   let admitted = 0;
@@ -90,24 +92,32 @@ export function createCredentialProxies(config: CredentialProxyOptions, ttlMs: n
           if (!explicit && !matched && !/^127\.0\.0\.1:\d+$/.test(req.headers.host ?? '')) throw new Error();
           const origin = matched ?? service.origins[0];
           target = new URL(explicit ?? origin + req.url);
-          if (target.protocol !== 'https:' || !service.origins.includes(target.origin) ||
+          const allowed = service.auth === 'none' ? isLoopbackHttp(target) : target.protocol === 'https:';
+          if (!allowed || !service.origins.includes(target.origin) ||
               target.username || target.password || target.hash) throw new Error();
         } catch { return deny(403); }
         if (active.size >= config.maxConcurrent || admitted >= config.maxRequests) return deny(429);
         const length = req.headers['content-length'];
         if (length && (!/^\d+$/.test(length) || Number(length) > config.maxRequestBytes)) return deny(413);
         admitted++;
-        let secret: string;
-        try { secret = readCredential(service.credential); } catch { return deny(503); }
         const controller = new AbortController();
         let upstreamResponse: IncomingMessage | undefined;
         const headers = cleanHeaders(req.headers);
         delete headers.host;
-        delete headers[service.header];
-        headers[service.header] = service.prefix + secret;
+        let secret: string | undefined;
+        if (service.auth === 'none') {
+          // Older Bun releases can forward even loopback node:http requests
+          // to HTTP_PROXY. Keep local request bodies on the host.
+          if (process.versions.bun && (process.env.HTTP_PROXY || process.env.http_proxy) &&
+              !semver.satisfies(process.versions.bun, '>=1.4.2')) return deny(503);
+        } else {
+          try { secret = readCredential(service.credential); } catch { return deny(503); }
+          headers[service.header] = service.prefix + secret;
+        }
         // Upstream responses are opaque. Registered upstreams are trusted not
         // to return credentials; do not pretend body redaction is a boundary.
-        const request = (transport ?? httpsRequest)(target, { method: req.method, headers, agent: false, signal: controller.signal });
+        const send = service.auth === 'none' ? httpRequest : (transport ?? httpsRequest);
+        const request = send(target, { method: req.method, headers, agent: false, signal: controller.signal });
         const stopUpstream = () => {
           upstreamResponse?.socket?.destroy(); request.socket?.destroy();
           controller.abort(); upstreamResponse?.destroy(); request.destroy();
@@ -136,10 +146,12 @@ export function createCredentialProxies(config: CredentialProxyOptions, ttlMs: n
           const result = await response;
           upstreamResponse = result;
           const output = cleanHeaders(result.headers);
-          delete output[service.header];
+          if (service.auth !== 'none') delete output[service.header];
           // Do not expose known raw credentials even if reflected in a header.
-          for (const [key, value] of Object.entries(output)) {
-            if (String(value).includes(secret)) delete output[key];
+          if (secret) {
+            for (const [key, value] of Object.entries(output)) {
+              if (String(value).includes(secret)) delete output[key];
+            }
           }
           res.writeHead(result.statusCode ?? 502, output);
           res.flushHeaders();

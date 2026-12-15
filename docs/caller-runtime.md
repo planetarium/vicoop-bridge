@@ -16,6 +16,9 @@ available through the daemon.
 Both backends can also opt into [host-held external-service credentials](credential-proxy.md)
 for native HTTP APIs, including fal JavaScript SDKs and GitHub clients. This
 keeps service keys outside the workload without replacing the service API.
+With [`auth: "none"`](credential-proxy.md#host-local-http-services), the same
+broker can expose an HTTP service on the host's `127.0.0.1` or `[::1]` to all
+callers of the agent.
 
 ## Initial setup
 
