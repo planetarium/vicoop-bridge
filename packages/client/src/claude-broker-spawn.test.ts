@@ -30,6 +30,9 @@ test('cancellation closes trusted input even when kill frames are ignored', asyn
       credential:()=>({kind:'oauth',secret:'mock-only'})});
     const child=adapter.spawn('unused',[],{});
     child.stdout!.resume();child.stderr!.resume();
+    // The fake relay never acknowledges the first chunk. Cancellation
+    // must still close the supervisor input without waiting for it.
+    child.stdin!.end(Buffer.alloc(96 * 1024));
     const closed=new Promise<number|null>(resolve=>child.on('close',resolve));
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -283,4 +286,31 @@ test('Foundry relay exposes only an execution grant and keeps provider configura
     child.stdin!.end();
     assert.equal(await done, 0); assert.equal(output, 'verified'); assert.equal(forwarded, 1);
   } finally { adapter.close(); upstream.closeAllConnections(); await new Promise<void>(r => upstream.close(() => r())); }
+});
+
+test('Claude relay delivers a full 5 MiB image envelope to a slow reader', { timeout: 15000 }, async () => {
+  const { createHash } = await import('node:crypto');
+  const { INPUT_FILE_MAX_BYTES } = await import('./backends/fetch-uri-file.js');
+  const image = Buffer.alloc(INPUT_FILE_MAX_BYTES, 0xab).toString('base64');
+  const envelope = JSON.stringify({ type: 'user', message: { role: 'user', content: [
+    { type: 'image', source: { type: 'base64', media_type: 'image/png', data: image } },
+  ] } }) + '\n';
+  const adapter = createClaudeBrokerSpawn('fixture', { spawnImpl: localSpawn,
+    credential: () => ({ kind: 'oauth', secret: 'mock-only' }) });
+  try {
+    const child = adapter.spawn(process.execPath, ['-e', `
+      const digest = require('node:crypto').createHash('sha256');
+      setTimeout(() => {
+        process.stdin.on('data', chunk => digest.update(chunk));
+        process.stdin.on('end', () => process.stdout.write(digest.digest('hex')));
+      }, 100);
+    `], {});
+    let output = '';
+    child.stdout!.on('data', data => output += data);
+    child.stderr!.resume();
+    const done = new Promise<number | null>(resolve => child.on('close', resolve));
+    child.stdin!.end(envelope);
+    assert.equal(await done, 0);
+    assert.equal(output, createHash('sha256').update(envelope).digest('hex'));
+  } finally { adapter.close(); }
 });

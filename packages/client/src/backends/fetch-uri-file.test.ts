@@ -184,3 +184,33 @@ test('fetchUriToBytes: rejects unsupported observed MIME', async () => {
     { name: 'FetchUriError', code: 'fetch_mime_mismatch' },
   );
 });
+
+test('fetchUriToBytes: reject mixed DNS answers containing special-use addresses before connecting', async () => {
+  for (const address of [
+    '192.0.0.8', '192.0.2.5', '192.88.99.2', '198.18.0.10', '198.19.255.255',
+    '198.51.100.1', '203.0.113.4', '::ffff:198.18.0.10', '64:ff9b::7f00:1',
+    '100::1', '2001:2::1', '2001:db8::1', '2002::1', '3fff:fff::1', 'fec0::1',
+  ]) {
+    let requested = false;
+    await assert.rejects(fetchUriToBytes('https://connector.example/image', 'image/png', {
+      allowedOrigins: ['https://connector.example'],
+      resolveHost: async () => [...PUBLIC_IP, address],
+      fetchImplForTest: async () => {
+        requested = true;
+        return new Response('data', { headers: { 'content-type': 'image/png' } });
+      },
+    }, NEVER), { code: 'fetch_blocked_host' }, address);
+    assert.equal(requested, false);
+  }
+});
+
+test('fetchUriToBytes: allow public IPv6 and public IPv4 via the well-known NAT64 prefix', async () => {
+  for (const address of ['2606:4700:4700::1111', '64:ff9b::808:808']) {
+    const file = await fetchUriToBytes('https://connector.example/image', 'image/png', {
+      allowedOrigins: ['https://connector.example'],
+      resolveHost: async () => [address],
+      fetchImplForTest: async () => new Response('data', { headers: { 'content-type': 'image/png' } }),
+    }, NEVER);
+    assert.equal(file.bytes, 'ZGF0YQ==');
+  }
+});

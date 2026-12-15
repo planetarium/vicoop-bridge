@@ -36,6 +36,8 @@ export class FetchUriError extends Error {
 
 export interface FetchUriPolicy {
   enabled?: boolean;
+  // An empty list denies all origins. Check before DNS on every hop.
+  allowedOrigins?: readonly string[];
   timeoutMs?: number;
   maxRedirects?: number;
   // Test seam only. Production uses the pinned-IP HTTPS path so DNS cannot
@@ -76,14 +78,21 @@ function parseIpv4(ip: string): number[] | null {
 function isBlockedIpv4(ip: string): boolean {
   const p = parseIpv4(ip);
   if (!p) return true;
-  const [a, b] = p;
+  const [a, b, c] = p;
+  // Exclude special-use, documentation and benchmarking networks as well
+  // as private ranges. https://www.iana.org/assignments/iana-ipv4-special-registry/
   return (
     a === 0 ||
     a === 10 ||
     a === 127 ||
     (a === 169 && b === 254) ||
     (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+    (a === 192 && b === 88 && c === 99) ||
     (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
     (a === 100 && b >= 64 && b <= 127) ||
     a >= 224
   );
@@ -115,22 +124,22 @@ function expandIpv6(ip: string): number[] | null {
 function isBlockedIpv6(ip: string): boolean {
   const p = expandIpv6(ip);
   if (!p) return true;
-  const isUnspecified = p.every((n) => n === 0);
-  const isLoopback = p.slice(0, 7).every((n) => n === 0) && p[7] === 1;
-  const firstByte = p[0] >> 8;
-  const secondByte = p[0] & 0xff;
-  const isUniqueLocal = (firstByte & 0xfe) === 0xfc;
-  const isLinkLocal = firstByte === 0xfe && (secondByte & 0xc0) === 0x80;
-  const isMulticast = firstByte === 0xff;
   const isMappedIpv4 = p.slice(0, 5).every((n) => n === 0) && p[5] === 0xffff;
-  if (isMappedIpv4) {
+  const isNat64 = p[0] === 0x64 && p[1] === 0xff9b && p.slice(2, 6).every(n => n === 0);
+  if (isMappedIpv4 || isNat64) {
     const a = p[6] >> 8;
     const b = p[6] & 0xff;
     const c = p[7] >> 8;
     const d = p[7] & 0xff;
     return isBlockedIpv4(`${a}.${b}.${c}.${d}`);
   }
-  return isUnspecified || isLoopback || isUniqueLocal || isLinkLocal || isMulticast;
+  // Accept ordinary global unicast (2000::/3), excluding protocol
+  // assignments, documentation networks and 6to4 transition addresses.
+  // https://www.iana.org/assignments/iana-ipv6-special-registry/
+  return (p[0] & 0xe000) !== 0x2000 ||
+    (p[0] === 0x2001 && (p[1] < 0x200 || p[1] === 0xdb8)) ||
+    p[0] === 0x2002 ||
+    (p[0] === 0x3fff && p[1] < 0x1000);
 }
 
 function isBlockedIp(ip: string): boolean {
@@ -188,6 +197,7 @@ async function validateUrlForFetch(
   url: URL,
   resolveHost: (hostname: string) => Promise<string[]>,
   signal: AbortSignal,
+  allowedOrigins?: readonly string[],
 ): Promise<string[]> {
   throwIfAborted(signal);
   if (url.protocol !== 'https:') {
@@ -195,6 +205,9 @@ async function validateUrlForFetch(
   }
   if (url.username || url.password) {
     throw new FetchUriError('fetch_blocked_host', 'file.uri must not include userinfo');
+  }
+  if (allowedOrigins && !allowedOrigins.includes(url.origin)) {
+    throw new FetchUriError('fetch_blocked_host', 'file.uri origin is not allowed');
   }
   let addresses: string[];
   try {
@@ -264,6 +277,7 @@ function fetchPinnedToAddress(url: URL, address: string, signal: AbortSignal): P
     };
     const req = https.request({
       protocol: 'https:',
+      agent: false, // Do not reuse a socket pinned by a different lookup.
       hostname: stripIpv6Brackets(url.hostname),
       port: url.port ? Number(url.port) : 443,
       path: `${url.pathname}${url.search}`,
@@ -283,12 +297,17 @@ function fetchPinnedToAddress(url: URL, address: string, signal: AbortSignal): P
       res.once('close', cleanupAbort);
       res.once('end', cleanupAbort);
       res.once('error', cleanupAbort);
-      const body = Readable.toWeb(res) as ReadableStream<Uint8Array>;
-      resolve(new Response(body, {
-        status: res.statusCode ?? 0,
-        statusText: res.statusMessage,
-        headers: headersFromIncoming(res.headers),
-      }));
+      try {
+        const status = res.statusCode ?? 0;
+        const noBody = status === 204 || status === 205 || status === 304;
+        if (noBody) res.destroy();
+        resolve(new Response(noBody ? null : Readable.toWeb(res) as ReadableStream<Uint8Array>, {
+          status, headers: headersFromIncoming(res.headers),
+        }));
+      } catch {
+        res.destroy();
+        reject(new FetchUriError('fetch_failed', 'Invalid file.uri response'));
+      }
     });
     req.on('error', (err) => {
       cleanupAbort();
@@ -356,7 +375,7 @@ export async function fetchUriToBytes(
   const timeout = makeTimeoutSignal(signal, timeoutMs);
   try {
     for (let redirects = 0; redirects <= maxRedirects; redirects++) {
-      const addresses = await validateUrlForFetch(current, resolveHost, timeout.signal);
+      const addresses = await validateUrlForFetch(current, resolveHost, timeout.signal, policy?.allowedOrigins);
       let res: Response;
       try {
         res = fetchImplForTest

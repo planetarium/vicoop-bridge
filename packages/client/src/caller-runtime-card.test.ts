@@ -9,6 +9,10 @@ test('container cards advertise supported inline inputs without changing host ca
     const host = AgentCard.parse(resolveBundledCard(kind));
     const before = JSON.stringify(host);
     const isolated = callerRuntimeCard(host, kind);
+    assert.doesNotMatch(isolated.description!, /HTTPS/);
+    const withImages = callerRuntimeCard(host, kind, { imageUrls: true });
+    assert.match(withImages.description!, /HTTPS file.uri/);
+    assert.match(withImages.skills![0].description!, /operator-approved origins/);
     assert.equal(JSON.stringify(host), before);
     if (kind === 'codex') assert.ok(host.defaultInputModes?.includes('application/json'));
     assert.ok(!isolated.defaultInputModes?.includes('application/json'));
@@ -24,43 +28,43 @@ test('container cards advertise supported inline inputs without changing host ca
 
 test('custom cards retain service descriptions but cannot advertise only unsupported input modes', () => {
   const custom = AgentCard.parse({ name: 'service', version: '1', description: 'Weather service', defaultInputModes: ['text/plain', 'application/json'], defaultOutputModes: ['image/png'], skills: [{ id: 'files', name: 'files', description: 'service', tags: [], outputModes: ['application/pdf'] }] });
-  const card = callerRuntimeCard(custom, 'codex', true);
+  const card = callerRuntimeCard(custom, 'codex', { custom: true });
   assert.match(card.description!, /Weather service/);
   assert.match(card.description!, /JSON data parts and arbitrary URI files are unsupported/);
   assert.deepEqual(card.defaultInputModes, ['text/plain']);
   assert.deepEqual(card.defaultOutputModes, ['text/plain']);
-  assert.throws(() => callerRuntimeCard({ ...custom, defaultInputModes: ['application/json'] }, 'codex', true), /must advertise supported/);
+  assert.throws(() => callerRuntimeCard({ ...custom, defaultInputModes: ['application/json'] }, 'codex', { custom: true }), /must advertise supported/);
 });
 
 test('custom caller cards remove traceability without changing the original extension list', () => {
   const host = AgentCard.parse({ name: 'custom', version: '1',
     capabilities: { extensions: [{ uri: TRACEABILITY_EXTENSION_URI }] },
   });
-  assert.deepEqual(callerRuntimeCard(host, 'claude', true).capabilities?.extensions, []);
+  assert.deepEqual(callerRuntimeCard(host, 'claude', { custom: true }).capabilities?.extensions, []);
   assert.equal(host.capabilities?.extensions?.length, 1);
 });
 
 test('file delivery is advertised only for explicitly enabled Claude and Codex callers', () => {
   for (const kind of ['claude', 'codex']) {
     const card = AgentCard.parse(resolveBundledCard(kind));
-    const enabled = callerRuntimeCard(card, kind, false, true);
+    const enabled = callerRuntimeCard(card, kind, { fileDelivery: true });
     assert.deepEqual(enabled.defaultOutputModes, ['text/plain', '*/*']);
     assert.match(enabled.description!, /A2A FileParts/);
     assert.deepEqual(callerRuntimeCard(card, kind).defaultOutputModes, ['text/plain']);
   }
-  assert.throws(() => callerRuntimeCard(AgentCard.parse(resolveBundledCard('claude')), 'openclaw', false, true), /Claude and Codex only/);
+  assert.throws(() => callerRuntimeCard(AgentCard.parse(resolveBundledCard('claude')), 'openclaw', { fileDelivery: true }), /Claude and Codex only/);
 });
 
 test('operations-only caller agents advertise structured proposal output', () => {
   const host = AgentCard.parse(resolveBundledCard('codex'));
-  const card = callerRuntimeCard(host, 'codex', false, false, ['merge-pr']);
+  const card = callerRuntimeCard(host, 'codex', { operations: ['merge-pr'] });
   assert.deepEqual(card.defaultOutputModes, ['text/plain','application/json']);
   assert.match(card.description ?? '', /operation proposals/);
 });
 
 test('file delivery and operation approval remain discoverable together', () => {
   const host = AgentCard.parse(resolveBundledCard('claude'));
-  const card = callerRuntimeCard(host, 'claude', false, true, ['merge-pr']);
+  const card = callerRuntimeCard(host, 'claude', { fileDelivery: true, operations: ['merge-pr'] });
   assert.ok(card.defaultOutputModes?.includes('application/json'));
   assert.match(card.description!, /FileParts/);
   assert.match(card.description!, /operation proposals/);

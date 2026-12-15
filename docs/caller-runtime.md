@@ -201,10 +201,11 @@ workspace or create a new identity. Restore access only intentionally: re-granti
 the same tuple reuses its retained files, while revoked old tasks stay revoked.
 Use `container remove` separately when retained data must be deleted.
 
-Input admission runs before allocating caller storage: Claude accepts inline
-PNG/JPEG/WebP/GIF images and PDF documents, while Codex accepts those images only.
-Each file is limited to 5 MiB decoded; unsupported MIME types, oversized files,
-URI inputs and data parts are rejected before reserving a caller scope.
+Claude and Codex accept PNG, JPEG, WebP and GIF images. Claude also accepts PDFs.
+Each file is limited to 5 MiB decoded. Use inline `file.bytes` or a
+[bridge-managed attachment](managed-attachments.md) when available. Operators can
+also [enable HTTPS image URLs](#signed-https-image-inputs). JSON data parts are
+unsupported.
 
 Each scope owns a private Docker network and two named volumes: `/workspace`
 and `/data/sessions/<backend>`. The root filesystem is read-only; writable HOME
@@ -246,6 +247,39 @@ bridge network, with no foreign container endpoints or custom network options. A
 resource fails closed. Do not manually edit scope records or share a state
 directory between daemons. A crash during owner-record mutation can leave
 `.guard`; inspect owner/process state before manually removing that guard.
+
+## Signed HTTPS image inputs
+
+External image downloads are disabled by default. To enable them for a connector,
+add the following field to the existing `backends.codex.caller_runtime` or
+`backends.claude.caller_runtime` object in `config.json` and restart the client.
+
+```json
+"imageUrlOrigins": ["https://connector.example", "https://cdn.example"]
+```
+
+Use up to 16 exact HTTPS origins, including any non-default port. Omit paths,
+trailing slashes, credentials, query strings, fragments and wildcards. Include
+every trusted redirect origin. All authorized callers of this agent can request
+images from these origins, so choose hosts that enforce access to each file.
+The connector verifies the signature and expiry. Remove the field or set it to
+`[]` to disable external downloads.
+
+The connector can send a signed URL in A2A `file.uri` with a matching `mimeType`
+(`image/png`, `image/jpeg`, `image/webp` or `image/gif`) and an optional `name`.
+Omit `bytes`. An image can be the only part of a message. The URL travels through
+the bridge as part of the task, so use short-lived links that remain valid
+through the expected queue wait. Never embed provider credentials.
+
+After scope verification and queue admission, the client host downloads up to
+16 files per message, counting external and managed inputs together, before
+allocating or changing the container. Each external download has a 10-second
+timeout and allows up to three redirects. The client checks the origin and
+public addresses on each hop and pins the connection to a checked address.
+The response Content-Type must match the declared type. Blocked, expired,
+oversized or mismatched images fail with `invalid_attachment`. The worker gets
+only the bytes and file metadata. Container network access stays unchanged.
+Managed inputs still use fresh bridge-authorized URLs independently of this list.
 
 ## Idle stop and resume
 
@@ -523,8 +557,8 @@ resources before restart; the next owner must still reconcile Docker state.
 Offline removal preflights the container, network and both volumes before any
 Docker removal, so ownership rejection leaves the remaining resources intact.
 
-Container agent cards advertise only the supported text/inline-file input modes;
-bundled descriptions omit host JSON-data support. Custom card descriptions are
+Container agent cards advertise the supported text and file input modes, including HTTPS images when enabled.
+Bundled descriptions omit host JSON-data support. Custom card descriptions are
 preserved with the container input contract appended, and a custom card with no
 supported input mode is rejected before daemon startup.
 

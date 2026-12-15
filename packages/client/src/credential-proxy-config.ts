@@ -17,6 +17,8 @@ const origin = (allowed: (url: URL) => boolean, description: string) =>
     } catch { return false; }
   }, description);
 
+export const HttpsOrigin = origin(u => u.protocol === 'https:', 'origins must be canonical HTTPS origins without paths or credentials');
+
 const service = z.discriminatedUnion('auth', [
   z.object({
     name: serviceName,
@@ -29,7 +31,7 @@ const service = z.discriminatedUnion('auth', [
   z.object({
     name: serviceName,
     auth: z.undefined(),
-    origins: z.array(origin(u => u.protocol === 'https:', 'origins must be canonical HTTPS origins without paths or credentials'))
+    origins: z.array(HttpsOrigin)
       .min(1).max(16),
     credential: z.union([
       z.object({ env: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/) }).strict(),

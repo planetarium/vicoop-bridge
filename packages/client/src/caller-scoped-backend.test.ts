@@ -1,5 +1,10 @@
 import { CallerDockerError } from './caller-runtime-diagnostics.js';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
+import dns from 'node:dns/promises';
+import https from 'node:https';
+import { Readable } from 'node:stream';
+import { EventEmitter } from 'node:events';
+import { managedDelivery } from './managed-files.js';
 import assert from 'node:assert/strict';
 import {
   CallerScopedBackend,
@@ -481,7 +486,7 @@ test('backend-specific MIME and size admission rejects inline files before consu
       Object.assign(f.pool, { kind });
       const input = task();
       input.message.parts = [{ kind: 'file', file: { mimeType, bytes } }];
-      assert.match(JSON.stringify(await f.run(input)), /caller_scope_required/);
+      assert.match(JSON.stringify(await f.run(input)), /invalid_attachment/);
       assert.equal(f.allocations.length, 0);
       assert.equal(f.workers.length, 0);
       assert.equal((await f.run(task('bob'))).at(-1)?.type, 'task.complete');
@@ -542,6 +547,7 @@ test('traceability requested through either negotiation surface is rejected befo
     const frames = await f.run(request);
     assert.equal(frames.length, 1);
     assert.equal(frames[0]?.type, 'task.fail');
+    assert.equal(frames[0].error.code, 'invalid_input');
     assert.equal(f.allocations.length, 0);
     assert.equal(f.workers.length, 0);
   }
@@ -904,5 +910,192 @@ test('network allocation logs a safe cause while preserving the public failure c
   assert.ok(JSON.stringify(logs).includes('docker_address_pool_exhausted'));
   assert.ok(!JSON.stringify(logs).includes('PRIVATE'));
   assert.equal((await f.run(task('bob'))).at(-1)?.type, 'task.complete');
+  await f.backend.close();
+});
+
+const connector = 'https://connector.example';
+const signedPath = '/images/private-token?sig=private-signature';
+const signed = connector + signedPath;
+function imageTask(uri = signed) {
+  const input = federatedTask();
+  input.message.parts = [{ kind: 'file', file: { name: 'photo.png', mimeType: 'image/png', uri } }];
+  return input;
+}
+
+// Exercise the production transport up to the socket, including DNS and the
+// pinned lookup, without making external requests.
+function imageTransport(t: TestContext) {
+  const lookups: string[] = [], requests: string[] = [];
+  t.mock.method(dns, 'lookup', async (host: string) => {
+    lookups.push(host);
+    return host === 'private.example' ? [{ address: '10.0.0.1' }] : [{ address: '93.184.216.34' }];
+  });
+  t.mock.method(https, 'request', (options: https.RequestOptions) => {
+    const path = options.path!;
+    options.lookup!(options.hostname!, { all: true }, (error, addresses) => {
+      assert.ifError(error);
+      assert.deepEqual(addresses, [{ address: '93.184.216.34', family: 4 }]);
+    });
+    requests.push('https://' + options.hostname + path);
+    const req = new EventEmitter();
+    return Object.assign(req, {
+      end() {
+        const headers: Record<string, string> = { 'content-type': 'image/png' };
+        let statusCode = 200;
+        if (path.startsWith('/redirect')) {
+          statusCode = 302;
+          headers.location = 'https://' + path.split('/')[2] + '/private-token';
+        }
+        if (path.startsWith('/expired')) statusCode = 403;
+        if (path.startsWith('/empty')) statusCode = 204;
+        if (path.startsWith('/large')) headers['content-length'] = String(5 * 1024 * 1024 + 1);
+        if (path.startsWith('/wrong')) headers['content-type'] = 'image/jpeg';
+        const response = Readable.from([Buffer.from('png')], { objectMode: false });
+        req.emit('response', Object.assign(response, { headers, statusCode }));
+      },
+    });
+  });
+  return { lookups, requests };
+}
+
+test('image URL configuration accepts only exact HTTPS origins', () => {
+  for (const origin of ['http://connector.example', 'https://*.example', 'https://user@connector.example',
+    connector + '/files', connector + '?key', connector + '#fragment']) {
+    assert.throws(() => CallerRuntimeConfig.parse({ ...options, imageUrlOrigins: [origin] }));
+  }
+  const origins = [connector, 'https://cdn.example:8443'];
+  assert.deepEqual(CallerRuntimeConfig.parse({ ...options, imageUrlOrigins: origins }).imageUrlOrigins, origins);
+});
+
+for (const kind of ['codex', 'claude']) {
+  for (const concurrent of [false, true]) {
+    test(`${kind} ${concurrent ? 'context' : 'serial'}: fetch initial and image-only follow-up after admission, before allocation`, async t => {
+      const { requests, lookups } = imageTransport(t);
+      const gate = deferred();
+      const seen: TaskAssignFrame[] = [];
+      const f = fixture(async (input, emit) => {
+        seen.push(input);
+        if (seen.length === 1) await gate.promise;
+        emit({ type: 'task.complete', taskId: input.taskId, status: { state: 'completed', timestamp: '' } });
+      }, { imageUrlOrigins: [connector], concurrency: concurrent
+        ? { perCaller: 2, global: 2, queuePerCaller: 2, queueTimeoutMs: 5000 } : undefined });
+      Object.assign(f.pool, { kind });
+      const fetchesAtAllocation: number[] = [];
+      const acquire = f.pool.acquire;
+      f.pool.acquire = async (...args) => {
+        fetchesAtAllocation.push(requests.length);
+        return acquire(...args);
+      };
+      f.pool.acquireContext = (id, context, signal, principal, retain) =>
+        f.pool.acquire(id, signal, principal, retain);
+      f.pool.stopContext = async () => {};
+      const forged = imageTask();
+      forged.executionScope!.id = 'a'.repeat(64);
+      assert.match(JSON.stringify(await f.run(forged)), /caller_scope_required/);
+      assert.deepEqual(lookups, []);
+
+      const initial = imageTask();
+      initial.message.parts.unshift({ kind: 'text', text: 'describe' });
+      const first = f.run(initial);
+      const reply = imageTask(signed + '2');
+      reply.taskId = reply.executionId = reply.message.messageId = 'reply';
+      const second = f.run(reply);
+      await flush();
+      assert.equal(requests.length, 1);
+      gate.resolve();
+      for (const frames of await Promise.all([first, second])) assert.equal(frames.at(-1)?.type, 'task.complete');
+      assert.deepEqual(fetchesAtAllocation, [1, 2]);
+      assert.deepEqual(requests, [signed, signed + '2']);
+      const resolved = { kind: 'file', file: { name: 'photo.png', mimeType: 'image/png', bytes: 'cG5n' } };
+      assert.deepEqual(seen.map(input => input.message.parts), [[initial.message.parts[0], resolved], [resolved]]);
+      assert.equal(seen[0].contextId, seen[1].contextId);
+      assert.doesNotMatch(JSON.stringify(seen), /private-token|private-signature/);
+      assert.match(JSON.stringify(initial), /private-signature/);
+      const bad = imageTask(connector + '/expired?private-signature');
+      assert.match(JSON.stringify(await f.run(bad)), /invalid_attachment/);
+      assert.deepEqual(fetchesAtAllocation, [1, 2]);
+      assert.equal(f.stops.length, 0);
+      await f.backend.close();
+    });
+  }
+}
+
+test('invalid images, origins and redirect targets fail without leaking signed URLs or allocating', async t => {
+  const { requests, lookups } = imageTransport(t);
+  const logs = t.mock.method(console, 'error', () => {});
+  const f = fixture();
+  const rejected = async (input: TaskAssignFrame) => {
+    const frames = await f.run(input);
+    assert.match(JSON.stringify(frames), /invalid_attachment/);
+    assert.doesNotMatch(JSON.stringify(frames), /private-token|private-signature|connector\.example/);
+  };
+  await rejected(imageTask()); // Disabled by default.
+  f.pool.options.imageUrlOrigins = [connector, 'https://private.example'];
+  for (const uri of ['invalid', 'http://connector.example', 'https://user@connector.example',
+    connector + ':8443', 'https://sub.connector.example', 'urn:vicoop:attachment:unclaimed']) {
+    await rejected(imageTask(uri));
+  }
+  for (const file of [{ uri: signed, mimeType: 'application/pdf' }, { uri: signed, mimeType: 'image/png', bytes: 'YQ==' }]) {
+    const input = imageTask();
+    input.message.parts = [{ kind: 'file', file }];
+    await rejected(input);
+  }
+  const excessive = imageTask();
+  excessive.message.parts = Array(17).fill(excessive.message.parts[0]);
+  await rejected(excessive);
+  assert.deepEqual(lookups, []);
+  await rejected(imageTask(connector + '/redirect/untrusted.example'));
+  assert.deepEqual(lookups, ['connector.example']);
+  await rejected(imageTask(connector + '/redirect/private.example'));
+  assert.equal(lookups.at(-1), 'private.example');
+  assert.equal(requests.length, 2);
+  for (const path of ['expired', 'empty', 'large', 'wrong']) {
+    await rejected(imageTask(connector + '/' + path + '/private-token?sig=private-signature'));
+  }
+  assert.doesNotMatch(JSON.stringify(logs.mock.calls), /private-token|private-signature/);
+  assert.equal(f.allocations.length, 0);
+  f.pool.options.imageUrlOrigins.push('https://cdn.example');
+  const allowed = imageTask(connector + '/redirect/cdn.example');
+  assert.equal((await f.run(allowed)).at(-1)?.type, 'task.complete');
+  assert.equal(requests.at(-1), 'https://cdn.example/private-token');
+  await f.backend.close();
+});
+
+test('only managed indices refresh through the bridge, with no fallback to external fetching', async t => {
+  const { requests } = imageTransport(t);
+  const input = imageTask();
+  input.message.parts.push({ kind: 'file', file: { uri: signed + 'old', mimeType: 'image/png' } });
+  input.managedInputIndices = [1];
+  const seen: TaskAssignFrame[] = [];
+  const f = fixture(async (task, emit) => {
+    seen.push(task);
+    emit({ type: 'task.complete', taskId: task.taskId, status: { state: 'completed', timestamp: '' } });
+  }, { imageUrlOrigins: [connector] });
+  const reads: number[] = [];
+  const frames = await managedDelivery.run({ readInput: async index => {
+    reads.push(index);
+    return 'https://storage.example/fresh';
+  } }, () => f.run(input));
+  assert.equal(frames.at(-1)?.type, 'task.complete');
+  assert.deepEqual(reads, [1]);
+  assert.deepEqual(requests, [signed, 'https://storage.example/fresh']);
+  assert.doesNotMatch(JSON.stringify(seen), /uri|private-token|fresh/);
+  input.managedInputIndices = [0];
+  assert.match(JSON.stringify(await f.run(input)), /invalid_attachment/);
+  assert.equal(requests.length, 2);
+  await f.backend.close();
+});
+
+test('cancellation during image resolution leaves the caller unallocated and releases the lease', async t => {
+  const started = deferred();
+  t.mock.method(dns, 'lookup', () => { started.resolve(); return new Promise(() => {}); });
+  const f = fixture(undefined, { imageUrlOrigins: [connector], maxScopes: 1 });
+  const controller = new AbortController();
+  const pending = f.run(imageTask(), controller.signal);
+  await started.promise;
+  controller.abort();
+  assert.match(JSON.stringify(await pending), /runtime_canceled/);
+  assert.equal(f.allocations.length, 0);
+  assert.equal((await f.run()).at(-1)?.type, 'task.complete');
   await f.backend.close();
 });

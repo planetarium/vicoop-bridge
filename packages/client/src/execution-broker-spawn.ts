@@ -100,6 +100,7 @@ export function createExecutionBrokerSpawn(container: string | (() => string), o
     };
     let readyWrite: (() => void) | undefined;
     let readyEnd: (() => void) | undefined;
+    let stdinDrained: (() => void) | undefined;
     const send = (frame: object) => {
       if (ended || !relay.stdin || relay.stdin.destroyed || relay.stdin.writableEnded) return;
       if (relay.stdin.writableLength > 8 * 1024 * 1024) { fail(); return; }
@@ -112,6 +113,7 @@ export function createExecutionBrokerSpawn(container: string | (() => string), o
       // Close the trusted supervisor input, discarding queued workload frames.
       // A stopped relay cannot process a kill frame or drain its input queue.
       relay.stdin?.destroy();
+      stdinDrained?.();
     };
     const finish = (code: number | null, signal: NodeJS.Signals | null) => {
       if (ended) return;
@@ -136,9 +138,20 @@ export function createExecutionBrokerSpawn(container: string | (() => string), o
     running.add(stop);
     const stdin = new Writable({
       write(chunk, _encoding, callback) {
+        // Claude sends a whole image envelope in one write. Base64 framing
+        // can exceed the 8 MiB supervisor queue even for one 5 MiB image.
+        // Wait for the workload pipe between chunks, keeping EOF available
+        // on the independent supervisor input for cancellation.
+        let offset = 0;
         const write = () => {
-          for (let offset = 0; offset < chunk.length; offset += 48 * 1024) send({ t: 'stdin', data: chunk.subarray(offset, offset + 48 * 1024).toString('base64') });
-          callback();
+          stdinDrained = undefined;
+          if (ended || terminating || relay.stdin?.destroyed) return callback();
+          const data = chunk.subarray(offset, offset + 48 * 1024);
+          offset += data.length;
+          const more = offset < chunk.length;
+          if (more) stdinDrained = write;
+          send({ t: 'stdin', data: data.toString('base64'), more });
+          if (!more) callback();
         };
         if (ready) write(); else readyWrite = write;
       },
@@ -183,6 +196,7 @@ export function createExecutionBrokerSpawn(container: string | (() => string), o
         try {
           const m = JSON.parse(line);
           if (m.t === 'ready') { ready = true; clearTimeout(startup); readyWrite?.(); readyWrite = undefined; readyEnd?.(); readyEnd = undefined; }
+          else if (m.t === 'stdin-drain') stdinDrained?.();
           else if (m.t === 'exit') {
             fileController.abort();
             termination.relayReportedAppCode = exitCode(m.code);
