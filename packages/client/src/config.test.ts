@@ -670,3 +670,60 @@ test('operator instructions and legacy alias are accepted for both caller backen
     operatorInstructions:'same',systemPrompt:'same'})), 'same');
   assert.throws(()=>CallerRuntimeConfig.parse({...base,operatorInstructions:'new',systemPrompt:'old'}), /must match/);
 });
+
+test('caller instruction paths follow their source config across overlays without loading inactive files', async t => {
+  const { callerOperatorInstructions } = await import('./caller-runtime-config.js');
+  const dir = mkdtempSync(join(tmpdir(), 'prompt-config-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const overlay = join(dir, 'overlay');
+  mkdirSync(overlay);
+  const base = { image: `sha256:${'a'.repeat(64)}`, stateDirectory: join(dir, 'state') };
+  const backend = (operatorInstructionsFile: string) => ({
+    runtime: 'container', caller_runtime: { ...base, operatorInstructionsFile },
+  });
+  const canonicalPath = join(dir, 'config.json');
+  const explicitPath = join(overlay, 'agent.json');
+  writeFileSync(canonicalPath, JSON.stringify({ backends: {
+    claude: backend('instructions.md'), codex: backend('missing.md'),
+  } }));
+  writeFileSync(explicitPath, JSON.stringify({ backends: { codex: backend('instructions.md') } }));
+  const config = overlayConfig(readConfig(canonicalPath)!, readConfig(explicitPath)!);
+  for (const kind of ['claude', 'codex'] as const) {
+    const runtime = config.backends![kind]!.caller_runtime!;
+    const file = join(kind === 'claude' ? dir : overlay, 'instructions.md');
+    assert.equal(runtime.operatorInstructionsFile, file);
+    const text = `# ${kind}\n\n  지침을 따르세요.\n`;
+    writeFileSync(file, text);
+    assert.equal(callerOperatorInstructions(runtime), text);
+    assert.equal(runtime.operatorInstructions, undefined);
+    assert.equal(runtime.systemPrompt, undefined);
+  }
+});
+
+test('caller instruction files enforce the inline text limits and fail startup with a diagnostic', async t => {
+  const { CallerRuntimeConfig, callerOperatorInstructions } = await import('./caller-runtime-config.js');
+  const { createCallerRuntime } = await import('./caller-runtime.js');
+  const dir = mkdtempSync(join(tmpdir(), 'prompt-config-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const file = join(dir, 'instructions.md');
+  const config = { image: `sha256:${'a'.repeat(64)}`, stateDirectory: join(dir, 'state'), operatorInstructionsFile: file };
+  for (const field of ['operatorInstructions', 'systemPrompt']) {
+    assert.throws(() => CallerRuntimeConfig.parse({ ...config, [field]: 'inline' }), /cannot be combined/);
+  }
+  for (const path of ['', '  ', 'bad\0path']) {
+    assert.throws(() => CallerRuntimeConfig.parse({ ...config, operatorInstructionsFile: path }), /operatorInstructionsFile/);
+  }
+  for (const kind of ['claude', 'codex'] as const) {
+    await assert.rejects(createCallerRuntime({ kind, agentId: 'test', config }), /operatorInstructionsFile .*instructions\.md.*ENOENT/);
+  }
+  assert.throws(() => callerOperatorInstructions({ operatorInstructionsFile: dir }), /regular file|EISDIR|EACCES/);
+  writeFileSync(file, Buffer.of(0xff));
+  assert.throws(() => callerOperatorInstructions(config), /operatorInstructionsFile .*instructions\.md.*valid UTF-8/);
+  for (const text of ['', ' \n ', 'bad\0text', 'a'.repeat(65537), '가'.repeat(22000)]) {
+    writeFileSync(file, text);
+    assert.throws(() => callerOperatorInstructions(config), /operatorInstructionsFile .*instructions\.md.*64 KiB/);
+  }
+  const limit = 'é'.repeat(32768);
+  writeFileSync(file, limit);
+  assert.equal(callerOperatorInstructions(config), limit);
+});

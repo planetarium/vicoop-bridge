@@ -797,15 +797,18 @@ test('container init accepts and preserves agent-wide Claude deny settings', asy
   assert.equal(f.auth(), 1);
 });
 
-for (const field of ['operatorInstructions', 'systemPrompt']) {
+for (const field of ['operatorInstructions', 'systemPrompt', 'operatorInstructionsFile']) {
   test(`Codex initialization and reinitialization preserve ${field} and caller storage`, async t => {
     const f = await fixture(t);
     const initial = await f.read();
-    initial.backends = {codex:{caller_runtime:{[field]:'Use the supplier skill.'}}};
+    const value = field === 'operatorInstructionsFile' ? 'instructions.md' : 'Use the supplier skill.';
+    await writeFile(join(f.dir, 'instructions.md'), 'Use the supplier skill.');
+    initial.backends = {codex:{caller_runtime:{[field]:value}}};
     await writeFile(f.path, JSON.stringify(initial));
     await runCallerContainerInit({...f.options,kind:'codex',image});
     const before = (await f.read()).backends.codex.caller_runtime;
-    assert.equal(before[field], 'Use the supplier skill.');
+    assert.equal(before[field], value);
+    if (field === 'operatorInstructionsFile') assert.equal(before.operatorInstructions, undefined);
     await runCallerContainerInit({...f.options,kind:'codex'});
     const after = (await f.read()).backends.codex.caller_runtime;
     assert.equal(after[field], before[field]);

@@ -2,17 +2,52 @@ import { OperationNames } from './operation-proposals.js';
 import { CallerFileDeliveryConfig, callerFilePendingBytes } from './caller-file-delivery.js';
 import { z } from 'zod';
 import { isAbsolute, posix } from 'node:path';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { CredentialProxyConfig, HttpsOrigin } from './credential-proxy-config.js';
 
+const MAX_INSTRUCTION_BYTES = 64 * 1024;
 const OperatorInstructions = z.string().refine(value => value.trim().length > 0 &&
-  !value.includes('\0') && Buffer.byteLength(value, 'utf8') <= 64 * 1024,
+  !value.includes('\0') && Buffer.byteLength(value, 'utf8') <= MAX_INSTRUCTION_BYTES,
   'operator instructions must be nonblank, NUL-free and at most 64 KiB');
 
-type OperatorInstructionOptions = { operatorInstructions?: string; systemPrompt?: string };
+type OperatorInstructionOptions = {
+  operatorInstructions?: string;
+  operatorInstructionsFile?: string;
+  systemPrompt?: string;
+};
 
-/** systemPrompt is the compatibility spelling used by older deployments. */
+/** Load once for the active backend, before constructing any caller workers. */
 export function callerOperatorInstructions(config: OperatorInstructionOptions): string | undefined {
-  return config.operatorInstructions ?? config.systemPrompt;
+  const path = config.operatorInstructionsFile;
+  if (path === undefined) return config.operatorInstructions ?? config.systemPrompt;
+  try {
+    if (!isAbsolute(path)) throw new Error('resolve the file relative to its config directory first');
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      if (!fstatSync(fd).isFile()) throw new Error('expected a regular file');
+      // Bound the read even when a file grows during startup.
+      const bytes = Buffer.alloc(MAX_INSTRUCTION_BYTES + 1);
+      let size = 0;
+      while (size < bytes.length) {
+        const n = readSync(fd, bytes, size, bytes.length - size, null);
+        if (!n) break;
+        size += n;
+      }
+      if (size > MAX_INSTRUCTION_BYTES) throw new Error('operator instructions must be at most 64 KiB');
+      let text: string;
+      try {
+        text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size));
+      } catch {
+        throw new Error('operator instructions must be valid UTF-8');
+      }
+      return OperatorInstructions.parse(text);
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    const reason = error instanceof z.ZodError ? error.issues[0].message : (error as Error).message;
+    throw new Error(`caller_runtime.operatorInstructionsFile ${path}: ${reason}`);
+  }
 }
 
 export const CallerRuntimeConfig = z
@@ -35,6 +70,8 @@ export const CallerRuntimeConfig = z
       .refine(entries => new Set(entries.map(entry => entry.name)).size === entries.length, 'shared bind names must be unique')
       .refine(entries => new Set(entries.map(entry => entry.source)).size === entries.length, 'shared bind sources must be unique'),
     operatorInstructions: OperatorInstructions.optional(),
+    operatorInstructionsFile: z.string().refine(path => path.trim().length > 0 && !path.includes('\0'),
+      'operatorInstructionsFile must be a nonblank, NUL-free path').optional(),
     systemPrompt: OperatorInstructions.optional(),
     // Operator-owned plain Docker volumes, shared by all callers of this agent.
     sharedVolumes: z.array(z.object({
@@ -77,6 +114,10 @@ export const CallerRuntimeConfig = z
   })
   .strict()
   .superRefine((config, context) => {
+    if (config.operatorInstructionsFile !== undefined &&
+        (config.operatorInstructions !== undefined || config.systemPrompt !== undefined))
+      context.addIssue({ code: 'custom', path: ['operatorInstructionsFile'],
+        message: 'operatorInstructionsFile cannot be combined with operatorInstructions or systemPrompt' });
     if (config.operatorInstructions !== undefined && config.systemPrompt !== undefined &&
         config.operatorInstructions !== config.systemPrompt)
       context.addIssue({ code: 'custom', path: ['operatorInstructions'],
@@ -95,6 +136,7 @@ export const CallerRuntimeConfig = z
 export type CallerRuntimeOptions = z.infer<typeof CallerRuntimeConfig>;
 
 export function assertCallerRuntimeBackend(kind: string, config: OperatorInstructionOptions): void {
-  if (kind !== 'claude' && kind !== 'codex' && callerOperatorInstructions(config) !== undefined)
+  if (kind !== 'claude' && kind !== 'codex' &&
+      (config.operatorInstructionsFile ?? config.operatorInstructions ?? config.systemPrompt) !== undefined)
     throw new Error('caller_runtime operator instructions are supported only for Claude and Codex');
 }

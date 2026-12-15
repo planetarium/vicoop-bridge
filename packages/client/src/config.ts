@@ -21,7 +21,7 @@ import type { z } from 'zod';
 
 import { existsSync, mkdirSync, readFileSync, statSync, realpathSync, rmdirSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { atomicWriteFile } from './fs-util.js';
 
 const CONFIG_FILENAME = 'config.json';
@@ -439,7 +439,16 @@ function normalizeConfig(raw: Record<string, unknown>): ClientConfig {
 // env vars / CLI flags carry the whole load (today's behavior).
 export function readConfig(path: string = defaultConfigPath()): ClientConfig | null {
   const raw = readConfigRaw(path);
-  return raw ? normalizeConfig(raw) : null;
+  if (!raw) return null;
+  const config = normalizeConfig(raw);
+  // Resolve paths before overlayConfig loses which file supplied a backend.
+  // Only the selected caller runtime opens its file, once at startup.
+  for (const backend of [config.backends?.claude, config.backends?.codex]) {
+    const runtime = backend?.caller_runtime;
+    if (runtime?.operatorInstructionsFile !== undefined)
+      runtime.operatorInstructionsFile = resolve(dirname(path), runtime.operatorInstructionsFile);
+  }
+  return config;
 }
 
 // Same parse + shape check as `readConfig` but without normalization, so

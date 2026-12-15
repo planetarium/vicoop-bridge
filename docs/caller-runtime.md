@@ -872,15 +872,29 @@ To change names, source paths or the mount list:
    containers receive the new mounts on acquisition. Existing data is retained;
    the existing recreation/conversation-reset behavior still applies.
 
-Changing only `operatorInstructions` (or its `systemPrompt` alias) requires a
-**daemon restart**, without image rebuild, container recreation, storage reset
-or caller-grant changes. Configuration is read at startup, not watched while the
-daemon runs. Instructions must be nonblank, at most 64 KiB of UTF-8, and NUL-free.
+To maintain instructions in a separate Markdown file, replace the inline field
+in either backend's `caller_runtime` with the following entry.
 
-For Claude, the bridge merges the text into one staged append-prompt file alongside
-identity, caller-context rules and other bridge-generated instructions on every
-execution, including resumes and retries. It does not mix `--append-system-prompt`
-with `--append-system-prompt-file`.
+```json
+"operatorInstructionsFile": "instructions.md"
+```
+
+The daemon resolves relative paths from the directory of the config file that
+declares the field. Absolute paths on the daemon host also work. Use a trusted
+file that callers cannot edit. The daemon reads the active backend's file once
+at startup and passes its text to the same prompt handling as inline instructions.
+It does not mount the file into the container. A missing or unreadable file, or
+combining the file field with `operatorInstructions` or `systemPrompt`, prevents
+startup. All forms require nonblank, NUL-free text of at most 64 KiB in UTF-8.
+
+Editing the instructions, including the file's contents, requires a **daemon
+restart**. No image rebuild, container recreation, storage reset or caller-grant
+changes are needed.
+
+For Claude, the bridge appends the text on every execution, including resumes
+and retries. When staging caller-context rules, it merges the text with those
+rules, identity and other bridge-generated instructions in one append-prompt
+file. It does not mix `--append-system-prompt` with `--append-system-prompt-file`.
 
 For Codex, operator instructions are passed as `developerInstructions`, alongside
 identity/workspace/proxy rules on ordinary A2A tasks and caller-context rules.
