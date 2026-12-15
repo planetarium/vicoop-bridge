@@ -69,7 +69,9 @@ separate entry to `credentialProxy.services` with explicit `"auth": "none"`.
 This mode skips upstream credential injection. The workload still needs the
 execution token. The broker strips that token, Authorization, x-api-key and
 cookies before forwarding the request. Omit `credential`, `header` and `prefix`.
-Every origin in this entry must use HTTP with exactly `127.0.0.1` or `[::1]`.
+Register exactly one HTTP origin per local service, using `127.0.0.1` or `[::1]`.
+Give additional local ports separate service names so that a container relay
+port matching a host service port cannot change the destination.
 Use a canonical origin without a path, trailing slash or default port.
 Hostnames (including `localhost`), other addresses and port zero are rejected.
 Use a separate HTTPS service for any host-held key.

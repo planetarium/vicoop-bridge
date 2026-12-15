@@ -9,24 +9,28 @@ export function isLoopbackHttp(url: URL): boolean {
 }
 
 const serviceName = z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/);
-const origins = (allowed: (url: URL) => boolean, description: string) =>
-  z.array(z.string().url().refine(value => {
+const origin = (allowed: (url: URL) => boolean, description: string) =>
+  z.string().url().refine(value => {
     try {
       const u = new URL(value);
       return allowed(u) && u.origin === value && !u.username && !u.password;
     } catch { return false; }
-  }, description)).min(1).max(16);
+  }, description);
 
 const service = z.discriminatedUnion('auth', [
   z.object({
     name: serviceName,
     auth: z.literal('none'),
-    origins: origins(isLoopbackHttp, 'auth: none requires canonical HTTP origins on 127.0.0.1 or [::1]'),
+    // The container relay's ephemeral Host can match a second host-local
+    // port. Give each local destination its own unambiguous service token.
+    origins: z.array(origin(isLoopbackHttp, 'auth: none requires a canonical HTTP origin on 127.0.0.1 or [::1]'))
+      .length(1, 'register each loopback origin as a separate service'),
   }).strict(),
   z.object({
     name: serviceName,
     auth: z.undefined(),
-    origins: origins(u => u.protocol === 'https:', 'origins must be canonical HTTPS origins without paths or credentials'),
+    origins: z.array(origin(u => u.protocol === 'https:', 'origins must be canonical HTTPS origins without paths or credentials'))
+      .min(1).max(16),
     credential: z.union([
       z.object({ env: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/) }).strict(),
       z.object({ file: z.string().refine(isAbsolute, 'credential file must be absolute') }).strict(),

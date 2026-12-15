@@ -69,8 +69,12 @@ test('auth none requires canonical loopback HTTP and excludes all injection sett
     'http://user@127.0.0.1', 'http://127.0.0.1/', 'http://[::1]/path', 'http://127.0.0.1?q',
     'https://127.0.0.1', 'https://api.example.test',
   ]) {
-    assert.throws(() => parse({ ...local, origins: [...local.origins, origin] }), origin);
+    assert.throws(() => parse({ ...local, origins: [origin] }), origin);
   }
+  // A secondary port could collide with the relay's Host on a direct POST.
+  const second = { ...local, name: 'other', origins: ['http://127.0.0.1:54775'] };
+  assert.throws(() => parse({ ...local, origins: [...local.origins, ...second.origins] }), /separate service/);
+  CredentialProxyConfig.parse({ services: [local, second] });
   for (const extra of [{ auth: undefined }, { credential: { env: 'KEY' } }, { header: 'Authorization' }, { prefix: 'Key ' }]) {
     assert.throws(() => parse({ ...local, ...extra }));
   }
