@@ -78,14 +78,21 @@ function parseIpv4(ip: string): number[] | null {
 function isBlockedIpv4(ip: string): boolean {
   const p = parseIpv4(ip);
   if (!p) return true;
-  const [a, b] = p;
+  const [a, b, c] = p;
+  // Exclude special-use, documentation and benchmarking networks as well
+  // as private ranges. https://www.iana.org/assignments/iana-ipv4-special-registry/
   return (
     a === 0 ||
     a === 10 ||
     a === 127 ||
     (a === 169 && b === 254) ||
     (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 0 && (c === 0 || c === 2)) ||
+    (a === 192 && b === 88 && c === 99) ||
     (a === 192 && b === 168) ||
+    (a === 198 && (b === 18 || b === 19)) ||
+    (a === 198 && b === 51 && c === 100) ||
+    (a === 203 && b === 0 && c === 113) ||
     (a === 100 && b >= 64 && b <= 127) ||
     a >= 224
   );
@@ -117,22 +124,22 @@ function expandIpv6(ip: string): number[] | null {
 function isBlockedIpv6(ip: string): boolean {
   const p = expandIpv6(ip);
   if (!p) return true;
-  const isUnspecified = p.every((n) => n === 0);
-  const isLoopback = p.slice(0, 7).every((n) => n === 0) && p[7] === 1;
-  const firstByte = p[0] >> 8;
-  const secondByte = p[0] & 0xff;
-  const isUniqueLocal = (firstByte & 0xfe) === 0xfc;
-  const isLinkLocal = firstByte === 0xfe && (secondByte & 0xc0) === 0x80;
-  const isMulticast = firstByte === 0xff;
   const isMappedIpv4 = p.slice(0, 5).every((n) => n === 0) && p[5] === 0xffff;
-  if (isMappedIpv4) {
+  const isNat64 = p[0] === 0x64 && p[1] === 0xff9b && p.slice(2, 6).every(n => n === 0);
+  if (isMappedIpv4 || isNat64) {
     const a = p[6] >> 8;
     const b = p[6] & 0xff;
     const c = p[7] >> 8;
     const d = p[7] & 0xff;
     return isBlockedIpv4(`${a}.${b}.${c}.${d}`);
   }
-  return isUnspecified || isLoopback || isUniqueLocal || isLinkLocal || isMulticast;
+  // Accept ordinary global unicast (2000::/3), excluding protocol
+  // assignments, documentation networks and 6to4 transition addresses.
+  // https://www.iana.org/assignments/iana-ipv6-special-registry/
+  return (p[0] & 0xe000) !== 0x2000 ||
+    (p[0] === 0x2001 && (p[1] < 0x200 || p[1] === 0xdb8)) ||
+    p[0] === 0x2002 ||
+    (p[0] === 0x3fff && p[1] < 0x1000);
 }
 
 function isBlockedIp(ip: string): boolean {

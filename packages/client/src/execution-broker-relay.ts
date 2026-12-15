@@ -215,7 +215,11 @@ function receive(m) {
     const res=fileResponses.get(m.id);if(res){fileResponses.delete(m.id);res.writeHead(200,{'content-type':'application/json'});res.end(JSON.stringify(m.result));}
   } else if (m.t === 'stdin' && child) {
     if (child.stdin.writableLength > 8 * 1024 * 1024) return shutdown(1);
-    child.stdin.write(Buffer.from(m.data, 'base64'));
+    child.stdin.write(Buffer.from(m.data, 'base64'), err => {
+      if (!m.more) return;
+      if (err) return shutdown(1);
+      send({t:'stdin-drain'});
+    });
   } else if (m.t === 'end' && child) child.stdin.end();
   else if (m.t === 'kill') {
     killGroup(m.signal === 'SIGKILL' ? 'SIGKILL' : 'SIGTERM');
