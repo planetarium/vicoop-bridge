@@ -47,11 +47,51 @@ environment; changing an external shell requires restarting the daemon.
 Missing/invalid credentials return a generic 503 without source paths or values.
 OAuth refresh and request signing are not implemented.
 
-Origins are exact canonical HTTPS origins, including a nondefault port when
+Services with credentials require exact canonical HTTPS origins, including a nondefault port when
 needed, without a trailing slash. No arbitrary upstream is accepted from the
 workload. Add backup API domains explicitly if an SDK uses them. Do not add
 storage/CDN origins to a credential-bearing service unless they should receive
 that service credential.
+
+### Host-local HTTP services
+
+For a service such as ComfyUI running on the bridge daemon's host, add a
+separate entry to `credentialProxy.services` with explicit `"auth": "none"`.
+
+```json
+{
+  "name": "comfy",
+  "auth": "none",
+  "origins": ["http://127.0.0.1:18188"]
+}
+```
+
+This mode skips upstream credential injection. The workload still needs the
+execution token. The broker strips that token, Authorization, x-api-key and
+cookies before forwarding the request. Omit `credential`, `header` and `prefix`.
+Every origin in this entry must use HTTP with exactly `127.0.0.1` or `[::1]`.
+Use a canonical origin without a path, trailing slash or default port.
+Hostnames (including `localhost`), other addresses and port zero are rejected.
+Use a separate HTTPS service for any host-held key.
+
+**Every caller of this agent can use the service's entire HTTP API**, including
+write operations and access to shared jobs or outputs. Only register a service
+whose full API you trust those callers to use. Loopback HTTP does not verify
+which local process owns the port. Keep the service and its host trusted.
+The packaged client connects directly to loopback. Older custom Bun builds
+(before 1.4.2) return 503 when `HTTP_PROXY` or `http_proxy` is set.
+
+Use the execution URL for direct requests, or the registered host URL with
+the fetch adapter. Both routes go through the broker.
+
+```js
+const { comfy } = JSON.parse(process.env.VICOOP_CREDENTIAL_PROXY);
+const { createProxyFetch } = await import(comfy.fetchModule);
+const localFetch = createProxyFetch(comfy);
+const history = await localFetch(comfy.origins[0] + "/history");
+```
+
+### Access and limits
 
 **All callers allowed to use this agent receive the configured services.**
 Execution isolation does not implement per-caller credential selection or
@@ -101,7 +141,7 @@ by this proxy.
 For direct HTTP, use `url + originalPath` with `Authorization: Bearer <token>`
 (also accepts `token`, `Key`, or `x-api-key` token authentication). The default
 destination is the service's first origin. Alternatively send the full original
-HTTPS URL in `x-vicoop-target-url` and the token in `x-vicoop-proxy-token`.
+URL in `x-vicoop-target-url` and the token in `x-vicoop-proxy-token`.
 The fal-compatible `x-fal-target-url` header is also accepted, but not together
 with `x-vicoop-target-url`. The full destination must match a registered origin.
 
@@ -155,7 +195,7 @@ Passthrough origins must be HTTPS and explicitly listed by the caller. They
 receive ordinary workload requests, never host credential injection. SDK-issued
 upload tokens and signed URLs remain workload-visible. Unknown destinations
 fail locally. Do not combine this fetch adapter with fal's `proxyUrl`: the
-adapter expects original HTTPS URLs. For inference-only use, fal's alternative
+adapter expects original service URLs. For inference-only use, fal's alternative
 `proxyUrl: {url: service.url, when: "always"}` with `credentials: service.token`
 is supported, but its upload PUTs are not covered by that middleware.
 

@@ -12,8 +12,14 @@ export function createProxyFetch(service, options = {}) {
     let redirects = 0;
     for (;;) {
       const target = new URL(request.url);
-      if (target.protocol !== 'https:' || target.username || target.password) throw new Error('Unsupported proxy destination');
       const proxied = service.origins.includes(target.origin);
+      // HTTP is only for registered host loopback services. Passthrough
+      // would reach the workload's own network namespace.
+      const loopback = proxied && target.protocol === 'http:' && target.port !== '0' &&
+        (target.hostname === '127.0.0.1' || target.hostname === '[::1]');
+      if ((!loopback && target.protocol !== 'https:') || target.username || target.password) {
+        throw new Error('Unsupported proxy destination');
+      }
       if (!proxied && !passthrough.has(target.origin)) throw new Error('Unregistered proxy destination');
       const headers = new Headers(request.headers);
       headers.delete('x-vicoop-proxy-token');

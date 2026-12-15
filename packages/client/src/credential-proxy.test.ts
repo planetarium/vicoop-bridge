@@ -46,14 +46,55 @@ async function fixture(handler: RequestListener, overrides: Record<string, unkno
   }};
 }
 
-test('configuration accepts only exact HTTPS origins and host references', () => {
-  for (const origin of ['http://api.example.test', 'https://api.example.test/', 'https://u:p@api.example.test', 'https://api.example.test/path']) {
+test('credential injection accepts only exact HTTPS origins and host references', () => {
+  for (const origin of ['http://127.0.0.1:18188', 'http://[::1]', 'http://api.example.test', 'https://api.example.test/', 'https://u:p@api.example.test', 'https://api.example.test/path']) {
     assert.throws(() => CredentialProxyConfig.parse({services:[{...fixtureConfig.services[0],origins:[origin]}]}));
   }
   for (const header of ['Host','Connection','Transfer-Encoding','Content-Length','X-Fal-Target-Url']) {
     assert.throws(() => CredentialProxyConfig.parse({services:[{...fixtureConfig.services[0],header}]}));
   }
   assert.throws(() => CredentialProxyConfig.parse({services:[{...fixtureConfig.services[0],credential:{value:'secret'}}]}));
+});
+
+test('auth none requires canonical loopback HTTP and excludes all injection settings', () => {
+  const local = { name: 'comfy', auth: 'none', origins: ['http://127.0.0.1:18188'] };
+  const parse = (service: unknown) => CredentialProxyConfig.parse({ services: [service] });
+  for (const origin of ['http://127.0.0.1', 'http://127.0.0.1:18188', 'http://[::1]', 'http://[::1]:8188']) {
+    parse({ ...local, origins: [origin] });
+  }
+  for (const origin of [
+    'http://localhost:18188', 'http://127.0.0.2', 'http://127.1', 'http://2130706433',
+    'http://[::ffff:127.0.0.1]', 'http://[::]', 'http://0.0.0.0', 'http://10.0.0.5',
+    'http://127.0.0.1.example.org', 'http://127.0.0.1:0', 'http://127.0.0.1:80',
+    'http://user@127.0.0.1', 'http://127.0.0.1/', 'http://[::1]/path', 'http://127.0.0.1?q',
+    'https://127.0.0.1', 'https://api.example.test',
+  ]) {
+    assert.throws(() => parse({ ...local, origins: [...local.origins, origin] }), origin);
+  }
+  for (const extra of [{ auth: undefined }, { credential: { env: 'KEY' } }, { header: 'Authorization' }, { prefix: 'Key ' }]) {
+    assert.throws(() => parse({ ...local, ...extra }));
+  }
+  assert.throws(() => parse({ ...fixtureConfig.services[0], origins: [...local.origins, 'https://api.example.test'] }));
+});
+
+test('SDK redirects recheck loopback registration and keep passthrough HTTPS-only', async () => {
+  const { createProxyFetch } = await import(helperPath);
+  const origin = 'http://[::1]:8188';
+  const service = { url: 'http://127.0.0.1:4000', token: 'temporary', origins: [origin] };
+  const targets: string[] = [];
+  const fetcher = createProxyFetch(service, {
+    passthroughOrigins: ['http://127.0.0.1:8888'],
+    fetch: async (url: string, init: RequestInit) => {
+      assert.equal(url, service.url);
+      const headers = new Headers(init.headers);
+      assert.equal(headers.get('x-vicoop-proxy-token'), service.token);
+      targets.push(headers.get('x-vicoop-target-url')!);
+      const location = targets.length === 1 ? '/next' : 'http://127.0.0.1:8888/view';
+      return new Response(null, { status: 307, headers: { location } });
+    },
+  });
+  await assert.rejects(fetcher(origin + '/start'), /Unsupported proxy destination/);
+  assert.deepEqual(targets, [origin + '/start', origin + '/next']);
 });
 
 test('native binary uploads and error responses survive; auth/control/hop headers do not', async () => {
