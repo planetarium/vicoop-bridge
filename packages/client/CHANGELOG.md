@@ -1,5 +1,12 @@
 # @vicoop-bridge/client
 
+## 0.56.0
+
+### Minor Changes
+
+- e1f2a62: Allow caller containers to access registered HTTP services on the daemon's 127.0.0.1 or [::1] with explicit `auth: "none"`. Host credential injection still requires HTTPS.
+- b0e9fd1: Allow caller-scoped Codex and Claude containers to receive signed HTTPS image inputs from origins configured in `caller_runtime.imageUrlOrigins`. External image downloads are disabled by default.
+
 ## 0.55.0
 
 ### Minor Changes
