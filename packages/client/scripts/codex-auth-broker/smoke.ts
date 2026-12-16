@@ -40,7 +40,7 @@ const task=(text:string,contextId='memory'):TaskAssignFrame=>({type:'task.assign
 async function run(text:string,context='memory') {
  const frames:UpFrame[]=[];
  await backend.handle(task(text,context),f=>frames.push(f),AbortSignal.timeout(70000));
- assert.ok(!JSON.stringify(frames).includes(selected.secret),'provider credential leaked into task frames');
+ if (selected.secret) assert.ok(!JSON.stringify(frames).includes(selected.secret),'provider credential leaked into task frames');
  const last=frames.at(-1);
  console.log(JSON.stringify({brokerStats:brokers.map(b=>b.stats),terminal:last?.type,state:last?.type==='task.complete'?last.status.state:undefined,error:last?.type==='task.fail'?last.error:undefined}));
  assert.equal(last?.type,'task.complete');

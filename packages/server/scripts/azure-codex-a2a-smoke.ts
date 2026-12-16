@@ -3,7 +3,7 @@
 // server is also a disposable Docker container. To use an existing local server,
 // set VICOOP_SMOKE_DATABASE_URL to an admin connection and explicitly opt in with
 // VICOOP_SMOKE_CREATE_DATABASE=1. No schema or rows are written to that admin DB.
-// Requires Docker and protected host provider credentials. Never point this at production.
+// Requires Docker and a configured host provider. Never point this at production.
 import assert from 'node:assert/strict';
 import { randomUUID, createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -27,11 +27,11 @@ import { DockerCallerRuntimePool } from '../../client/src/caller-runtime-docker.
 
 const image = process.env.VICOOP_SMOKE_CODEX_IMAGE ?? process.env.VICOOP_AZURE_SMOKE_IMAGE;
 assert.ok(image, 'Set VICOOP_SMOKE_CODEX_IMAGE to a pinned real Codex caller image');
-assert.ok(process.env.VICOOP_CODEX_RESPONSES_API_KEY || process.env.AZURE_OPENAI_API_KEY,
-  'Set host-only Responses or Azure provider authentication');
+assert.ok(process.env.VICOOP_CODEX_RESPONSES_BASE_URL || process.env.AZURE_OPENAI_API_KEY,
+  'Configure a host Responses or Azure provider');
 const credential = await createCodexCredentialReader()();
 const secrets = [credential.secret, ...Object.values(credential.responsesHeaders ?? {})];
-const containsCredential = (text: string) => secrets.some(secret => text.includes(secret));
+const containsCredential = (text: string) => secrets.some(secret => secret !== undefined && text.includes(secret));
 const id = `azure-a2a-${randomUUID()}`;
 const databaseContainer = `${id}-postgres`;
 const databaseName = `vicoop_azure_smoke_${randomUUID().replaceAll('-', '')}`;

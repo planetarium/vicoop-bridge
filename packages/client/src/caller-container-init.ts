@@ -138,7 +138,7 @@ export async function runCallerContainerInit(
   await credential();
   const isProviderEnvironment = providerEnvironmentCheck();
   log.info(
-    `${opts.kind} host authentication found; credentials remain on the host.`,
+    `${opts.kind} host provider configuration validated.`,
   );
   const run = opts.dockerRun ?? runDockerCommand;
   const command = async (

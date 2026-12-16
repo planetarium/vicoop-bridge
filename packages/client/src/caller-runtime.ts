@@ -48,7 +48,7 @@ export async function createCallerRuntime(args: {
     args.kind === 'claude' ? createClaudeCredentialReader() : undefined;
   const codexCredential =
     args.kind === 'codex' ? createCodexCredentialReader() : undefined;
-  const selected = await (claudeCredential ?? codexCredential)!();
+  const claudeSelected = await claudeCredential?.();
   const codexSelected = codexCredential ? await codexCredential() : undefined;
   const providerModel = codexSelected?.responsesProvider?.model ?? codexSelected?.azureModel;
   const codexArgs = args.kind === 'codex'
@@ -112,7 +112,7 @@ export async function createCallerRuntime(args: {
         args.kind === 'claude'
           ? createClaudeBrokerSpawn(containerId, {
               credential: claudeCredential!,
-              authentication: selected.kind,
+              authentication: claudeSelected!.kind,
               ttlMs: config.taskTimeoutMs,
               credentialProxy: config.credentialProxy,
               fileDelivery,
@@ -126,7 +126,7 @@ export async function createCallerRuntime(args: {
               createBroker: () => {
                 const providerBroker = createCodexAuthBroker({
                   credential: codexCredential!,
-                  authentication: selected.kind,
+                  authentication: codexSelected!.kind,
                   responsesProvider: codexSelected?.responsesProvider,
                   azureEndpoint: codexSelected?.azureEndpoint,
                   azureModel: codexSelected?.azureModel,
