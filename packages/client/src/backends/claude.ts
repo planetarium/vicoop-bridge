@@ -1,7 +1,7 @@
 import { currentApprovalRequester } from '../remote-approval.js';
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -1668,14 +1668,32 @@ export function createClaudeBackend(
 ): Backend & { getSendFileMcpServer(): SendFileMcpServer | null } {
   const command = opts.command ?? 'claude';
   const cwd = opts.cwd;
-  // Isolation cwd for openai-compat spawns (see ClaudeBackendOptions). Resolved
-  // lazily on first use and memoized — including the fallback to the operator
-  // `cwd` if the dir can't be created — so a hostile temp root degrades to the
-  // pre-isolation behaviour rather than failing the task.
-  const openaiCompatCwd = opts.openaiCompatCwd ?? join(tmpdir(), 'vicoop-bridge-claude-oai');
-  // `null` = not yet resolved; afterwards holds the dir to spawn in (or the
-  // operator cwd / undefined on a creation failure).
-  let openaiCompatCwdResolved: string | undefined | null = null;
+  // Service accounts sharing /tmp need separate private directories.
+  const uid = process.geteuid?.();
+  const openaiCompatCwd = opts.openaiCompatCwd ?? join(
+    tmpdir(),
+    uid === undefined ? 'vicoop-bridge-claude-oai' : `vicoop-bridge-claude-oai-${uid}`,
+  );
+  // Temp cleanup can remove the directory between spawns. Never run a proxy
+  // turn in the operator project if the isolation directory is unavailable.
+  const ensureOpenAICompatCwd = () => {
+    try {
+      mkdirSync(openaiCompatCwd, { recursive: true, mode: 0o700 });
+      const dir = lstatSync(openaiCompatCwd);
+      if (!dir.isDirectory()) throw new Error('Expected a directory without symlinks');
+      // mkdir does not apply its mode to an existing directory. Reject unsafe
+      // permissions rather than changing a potentially unrelated directory.
+      if (uid !== undefined && (dir.uid !== uid || (dir.mode & 0o777) !== 0o700)) {
+        throw new Error('Expected a directory owned by the current user with mode 0700');
+      }
+    } catch (err) {
+      // The spawn error is forwarded to callers. Keep host paths and uid local.
+      timingLogger.warn?.(
+        `[claude] isolation cwd=${safeToken(openaiCompatCwd)} error=${safeToken(errorMessage(err))}`,
+      );
+      throw new Error('OpenAI-compatible isolation directory unavailable');
+    }
+  };
   const extraArgs = opts.extraArgs ?? [];
   const permissions = opts.settings?.permissions;
   const configuredMode = permissions !== null && typeof permissions === 'object'
@@ -1720,22 +1738,6 @@ export function createClaudeBackend(
   const setIntervalImpl = opts.setIntervalFn ?? ((fn, ms) => setInterval(fn, ms));
   const clearIntervalImpl = opts.clearIntervalFn ?? ((h) => clearInterval(h as ReturnType<typeof setInterval>));
   const timingLogger = createLogger();
-  // Resolve (and create-on-first-use) the openai-compat isolation cwd. Memoized
-  // so the mkdir runs at most once per backend; on failure we fall back to the
-  // operator `cwd` and remember that so we don't retry-and-warn every task.
-  const resolveOpenAICompatCwd = (): string | undefined => {
-    if (openaiCompatCwdResolved !== null) return openaiCompatCwdResolved;
-    try {
-      mkdirSync(openaiCompatCwd, { recursive: true });
-      openaiCompatCwdResolved = openaiCompatCwd;
-    } catch (err) {
-      timingLogger.warn?.(
-        `[claude] openai-compat isolation cwd ${openaiCompatCwd} could not be created; falling back to operator cwd: ${errorMessage(err)}`,
-      );
-      openaiCompatCwdResolved = cwd;
-    }
-    return openaiCompatCwdResolved;
-  };
   const sendFileMcpOpts =
     opts.sendFileMcp && opts.sendFileMcp.allowedRoots.length > 0
       ? opts.sendFileMcp
@@ -2752,7 +2754,7 @@ export function createClaudeBackend(
       // the isolation cwd does not cover the operator's user-global
       // `~/.claude/CLAUDE.md`, which claude loads regardless of cwd — that is
       // what `--setting-sources project` above is for.
-      const effectiveCwd = envelope ? resolveOpenAICompatCwd() : cwd;
+      const effectiveCwd = envelope ? openaiCompatCwd : cwd;
 
       // Opt openai-compat spawns into Anthropic's 1-hour extended prompt cache.
       // These turns are stateless (fresh session each time) and a conversation
@@ -2789,6 +2791,7 @@ export function createClaudeBackend(
         timingLogger.debug(
           `claude.spawn.start taskId=${safeToken(task.taskId)} command=${safeToken(command)} cwd=${effectiveCwd ? safeToken(effectiveCwd) : '<default>'} argv=${safeToken(redactFileCapability(JSON.stringify(args)), 8000)}`,
         );
+        if (envelope) ensureOpenAICompatCwd();
         child = spawnFn(command, args, { cwd: effectiveCwd, env: effectiveEnv });
         recorder.mark('spawn');
       } catch (err) {
@@ -3634,6 +3637,7 @@ export function createClaudeBackend(
             `model=${safeToken(assistantModel ?? initModel ?? 'unknown', 60)}`,
         );
         try {
+          if (envelope) ensureOpenAICompatCwd();
           child = spawnFn(command, retryArgs, { cwd: effectiveCwd, env: effectiveEnv });
           registerSendFileExecution();
           approvalLifetime = new AbortController();

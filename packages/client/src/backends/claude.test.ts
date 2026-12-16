@@ -3113,11 +3113,12 @@ test('non-openai-compat spawn keeps skills intact (no lean-context flags)', asyn
   assert.equal(args.includes('--setting-sources'), false);
 });
 
-test('openai-compat task spawns in the isolation cwd, not the operator cwd', async () => {
+test('openai-compat recreates the isolation cwd before spawning after temp cleanup', async () => {
   // The operator cwd carries CLAUDE.md / project settings / hooks that are
   // off-target for a stateless chat/completions proxy turn; openai-compat
   // spawns are redirected to an empty isolation dir instead.
-  const isolation = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-oai-cwd-'));
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-oai-cwd-'));
+  const isolation = path.join(root, 'isolation');
   try {
     const fake = scriptedSpawn({
       lines: [
@@ -3127,17 +3128,67 @@ test('openai-compat task spawns in the isolation cwd, not the operator cwd', asy
       exitCode: 0,
     });
     const backend = createClaudeBackend({
-      spawn: fake.spawn,
+      spawn(command, args, options) {
+        assert.equal(options.cwd, isolation);
+        assert.ok(statSync(isolation).isDirectory());
+        return fake.spawn(command, args, options);
+      },
       cwd: '/operator/project',
       openaiCompatCwd: isolation,
     });
-    const { emit } = collect();
-    await backend.handle(assignWithOpenAICompat('hi', {}), emit, NEVER);
-    assert.equal(fake.lastChild()?.cwd, isolation);
+    for (const message of ['first', 'second']) {
+      const { emit, frames } = collect();
+      await backend.handle(assignWithOpenAICompat(message, {}), emit, NEVER);
+      assert.equal(frames.at(-1)?.type, 'task.complete');
+      assert.equal(fake.lastChild()?.cwd, isolation);
+      await fs.rmdir(isolation);
+    }
   } finally {
-    await fs.rm(isolation, { recursive: true, force: true });
+    await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+for (const obstacle of ['symlink', 'file', 'permissive directory']) {
+  test(`openai-compat rejects a ${obstacle} at the isolation cwd without exposing the path and can recover`, {
+    skip: obstacle === 'permissive directory' && process.platform === 'win32',
+  }, async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-oai-cwd-'));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const isolation = path.join(root, 'isolation');
+    const project = path.join(root, 'project');
+    await fs.mkdir(project);
+    if (obstacle === 'symlink') {
+      await fs.symlink(project, isolation, 'junction');
+    } else if (obstacle === 'file') {
+      await fs.writeFile(isolation, '');
+    } else {
+      await fs.mkdir(isolation);
+      await fs.chmod(isolation, 0o770);
+    }
+
+    const fake = scriptedSpawn({
+      lines: [JSON.stringify({ type: 'result', subtype: 'success', result: 'ok' })],
+    });
+    const backend = createClaudeBackend({ spawn: fake.spawn, cwd: project, openaiCompatCwd: isolation });
+    const first = collect();
+    await backend.handle(assignWithOpenAICompat('first', {}), first.emit, NEVER);
+    const failure = first.frames.at(-1);
+    assert.ok(failure?.type === 'task.fail');
+    assert.equal(failure.error.code, 'spawn_failed');
+    assert.equal(failure.error.message, 'OpenAI-compatible isolation directory unavailable');
+    assert.ok(!fake.lastChild());
+
+    if (obstacle === 'permissive directory') {
+      await fs.chmod(isolation, 0o700);
+    } else {
+      await fs.unlink(isolation);
+    }
+    const second = collect();
+    await backend.handle(assignWithOpenAICompat('second', {}), second.emit, NEVER);
+    assert.equal(second.frames.at(-1)?.type, 'task.complete');
+    assert.equal(fake.lastChild()?.cwd, isolation);
+  });
+}
 
 test('non-openai-compat task keeps the operator cwd', async () => {
   const fake = scriptedSpawn({
