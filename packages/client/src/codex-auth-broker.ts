@@ -1,3 +1,4 @@
+import { isIPv4 } from 'node:net';
 import semver from 'semver';
 import { parseCodexCallerSettings, type CodexCallerSettings } from './codex-caller-settings.js';
 import { BACKENDS_MANIFEST } from './backends-manifest.js';
@@ -21,9 +22,10 @@ class InvalidCodexLogin extends Error {}
 
 type ResponsesProvider = { endpoint: string; model: string };
 
-export type CodexCredential = {
-  kind: 'api-key' | 'oauth';
-  secret: string;
+export type CodexCredential = (
+  | { kind: 'api-key' | 'oauth'; secret: string }
+  | { kind: 'none'; secret?: never; responsesProvider: ResponsesProvider; responsesHeaders?: never }
+) & {
   responsesHeaders?: Readonly<Record<string, string>>;
   accountId?: string;
   responsesProvider?: ResponsesProvider;
@@ -52,9 +54,24 @@ function validateAzureModels(model: string | undefined, deployment: string | und
     throw new Error('Azure Codex requires a supported logical model and a valid deployment name');
 }
 
-function responsesProvider(endpoint?: string, model?: string): ResponsesProvider {
+function privateHttpEndpoint(endpoint: string): string {
+  // Validate the literal before URL can normalize shorthand, hex or octal IPv4.
+  const match = /^http:\/\/(\[::1\]|[\d.]+):([1-9]\d{0,4})(\/[^@?#\\]*)?$/.exec(endpoint);
+  const host = match?.[1];
+  if (!match || !host || Number(match[2]) > 65535 || /[\x00-\x20\x7f]/.test(endpoint) ||
+      !(host === '[::1]' || (isIPv4(host) && /^(?:127|10|172\.(?:1[6-9]|2\d|3[01])|192\.168)\./.test(host))))
+    throw new Error('Codex HTTP requires a loopback or RFC 1918 IP and explicit port');
+  const path = match[3] ?? '/';
+  if (new URL(endpoint).pathname !== path)
+    throw new Error('Invalid Codex HTTP base path');
+  // Retain explicit :80 for the broker's second validation.
+  return endpoint.replace(/\/+$/, '');
+}
+
+function responsesProvider(endpoint?: string, model?: string, http = false): ResponsesProvider {
   if (!model || !/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/.test(model))
     throw new Error('Codex Responses provider requires an explicit model ID');
+  if (http) return { endpoint: privateHttpEndpoint(endpoint ?? ''), model };
   // Accept an HTTPS base URL with an optional path prefix. Append only the
   // broker's own routes. Keep credentials and query parameters out of the URL.
   if (!endpoint || !/^https:\/\/[^\s@?#\\]+$/i.test(endpoint))
@@ -122,20 +139,29 @@ export function createCodexCredentialReader(
     'VICOOP_CODEX_AZURE_DEPLOYMENT', 'VICOOP_CODEX_AZURE_API_VERSION', 'AZURE_OPENAI_API_KEY',
     'AZURE_OPENAI_ENDPOINT', 'AZURE_OPENAI_AUTH_TOKEN', 'AZURE_OPENAI_AD_TOKEN', 'AZURE_OPENAI_API_VERSION'];
   const responsesKeys = ['VICOOP_CODEX_RESPONSES_BASE_URL', 'VICOOP_CODEX_RESPONSES_MODEL', 'VICOOP_CODEX_RESPONSES_API_KEY',
-    'VICOOP_CODEX_RESPONSES_EXTRA_HEADERS'];
+    'VICOOP_CODEX_RESPONSES_EXTRA_HEADERS', 'VICOOP_CODEX_RESPONSES_AUTH', 'VICOOP_CODEX_RESPONSES_ALLOW_HTTP'];
   if (responsesKeys.some(key => env[key] !== undefined)) {
     const conflicts = [...azureKeys, 'OPENAI_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_API_VERSION'];
     if (conflicts.some(key => env[key] !== undefined))
       throw new Error('Conflicting Codex Responses provider settings');
-    const provider = responsesProvider(env.VICOOP_CODEX_RESPONSES_BASE_URL, env.VICOOP_CODEX_RESPONSES_MODEL);
+    const auth = env.VICOOP_CODEX_RESPONSES_AUTH;
+    const allowHttp = env.VICOOP_CODEX_RESPONSES_ALLOW_HTTP;
+    const http = auth === 'none' && allowHttp === 'true';
+    if (!http && (auth !== undefined || allowHttp !== undefined))
+      throw new Error('Codex HTTP requires both AUTH=none and ALLOW_HTTP=true');
+    const provider = responsesProvider(env.VICOOP_CODEX_RESPONSES_BASE_URL, env.VICOOP_CODEX_RESPONSES_MODEL, http);
     const secret = env.VICOOP_CODEX_RESPONSES_API_KEY;
-    if (!secret || !/^[!-~]+$/.test(secret))
+    if (http && (secret !== undefined || env.VICOOP_CODEX_RESPONSES_EXTRA_HEADERS !== undefined || env.CODEX_API_KEY !== undefined))
+      throw new Error('Codex HTTP forbids API keys and extra headers');
+    if (!http && (!secret || !/^[!-~]+$/.test(secret)))
       throw new Error('Host Codex Responses API key is unavailable');
     const { headers, sources } = readResponsesHeaders(env);
+    if (http) conflicts.push('CODEX_API_KEY');
     const settings = [...responsesKeys, ...conflicts, ...sources].map(key => [key, env[key]] as const);
     return () => {
       if (settings.some(([key, value]) => env[key] !== value))
         throw new Error('Host Codex Responses configuration changed; restart the bridge');
+      if (secret === undefined) return { kind: 'none', responsesProvider: { ...provider } };
       return { kind: 'api-key', secret, responsesProvider: { ...provider }, responsesHeaders: headers };
     };
   }
@@ -260,7 +286,7 @@ export function createCodexCredentialReader(
 
 export function createCodexAuthBroker(opts: {
   credential: CodexCredentialReader;
-  authentication: 'api-key' | 'oauth';
+  authentication: CodexCredential['kind'];
   upstream?: string;
   responsesProvider?: ResponsesProvider;
   azureEndpoint?: string;
@@ -276,17 +302,21 @@ export function createCodexAuthBroker(opts: {
   if (azure && oauth) throw new Error('Azure Codex requires API-key authentication');
   if (azure) validateAzureModels(opts.azureModel, opts.azureDeployment);
   else if (opts.azureModel || opts.azureDeployment) throw new Error('Azure Codex requires an endpoint');
-  const custom = opts.responsesProvider;
+  const custom = opts.responsesProvider && { ...opts.responsesProvider };
+  const http = opts.authentication === 'none';
+  if (http && !custom) throw new Error('Codex HTTP requires a dedicated Responses provider');
   if (custom && (azure || oauth || opts.upstream))
-    throw new Error('Codex Responses provider requires a dedicated API-key upstream');
-  const customUrl = custom ? new URL(responsesProvider(custom.endpoint, custom.model).endpoint) : undefined;
+    throw new Error('Codex Responses provider requires a dedicated upstream');
+  const customUrl = custom ? new URL(responsesProvider(custom.endpoint, custom.model, http).endpoint) : undefined;
   const origin = customUrl?.origin ?? azure?.origin ?? (oauth ? 'https://chatgpt.com' : 'https://api.openai.com');
   return createExecutionAuthBroker({
     ...opts,
     upstream: opts.upstream ?? origin,
     origins: [origin],
     pathPrefix: customUrl ? customUrl.pathname.replace(/\/$/, '') : azure ? azure.pathname : opts.upstream ? '' : oauth ? '/backend-api/codex' : '/v1',
-    transformBody: azure ? data => ({ ...data, model: opts.azureDeployment }) : undefined,
+    transformBody: azure ? data => ({ ...data, model: opts.azureDeployment }) :
+      // Reserialize validated JSON so duplicate model keys cannot reach the provider.
+      http ? data => data : undefined,
     allow(req) {
       // Built-in OpenAI tries WebSockets first. 426 selects its HTTP fallback
       // immediately; 403 causes repeated handshakes before falling back.
@@ -326,11 +356,18 @@ export function createCodexAuthBroker(opts: {
         credential.responsesProvider?.model !== custom?.model ||
         credential.azureEndpoint !== azure?.href.replace(/\/$/, '') ||
         credential.azureModel !== opts.azureModel ||
-        credential.azureDeployment !== opts.azureDeployment ||
-        !credential.secret ||
-        /\s/.test(credential.secret)
+        credential.azureDeployment !== opts.azureDeployment
       )
         throw new BrokerRejection(503);
+      if (http) {
+        // Older Bun versions can honor HTTP_PROXY even with agent: false.
+        if (credential.secret !== undefined || credential.responsesHeaders !== undefined ||
+            (process.versions.bun && (process.env.HTTP_PROXY || process.env.http_proxy) &&
+              !semver.satisfies(process.versions.bun, '>=1.4.2')))
+          throw new BrokerRejection(503);
+        return { 'content-type': 'application/json' };
+      }
+      if (!credential.secret || /\s/.test(credential.secret)) throw new BrokerRejection(503);
       const headers: Record<string, string> = {
         ...(custom ? credential.responsesHeaders : undefined),
         'content-type': 'application/json',

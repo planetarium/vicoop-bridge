@@ -109,6 +109,34 @@ VICOOP_SMOKE_CODEX_IMAGE=sha256:YOUR_REAL_CALLER_IMAGE_ID \
   pnpm exec tsx packages/server/scripts/azure-codex-a2a-smoke.ts
 ```
 
+### HTTP on a trusted isolated link
+
+HTTPS remains the default. For an inference server on the bridge host or a
+dedicated private link, set all four variables on the host and restart the bridge.
+
+```sh
+export VICOOP_CODEX_RESPONSES_BASE_URL=http://10.20.30.2:8888/v1
+export VICOOP_CODEX_RESPONSES_MODEL=DeepSeek-v4.1-Flash-EXL3
+export VICOOP_CODEX_RESPONSES_AUTH=none
+export VICOOP_CODEX_RESPONSES_ALLOW_HTTP=true
+```
+
+**Prompts, tool results and completions cross this link in cleartext.** A private
+address provides no confidentiality or peer authentication. Use this mode only
+on a trusted isolated link. Anyone who can modify responses could influence tool calls.
+
+Use a literal loopback address (127.0.0.0/8 or `[::1]`) or an RFC 1918 IPv4
+address with an explicit port from 1 to 65535. Hostnames, URL credentials,
+queries and fragments are rejected. Unset provider API keys and
+`VICOOP_CODEX_RESPONSES_EXTRA_HEADERS`. The broker checks the execution grant
+locally, sends only the configured model to the pinned Responses and compaction
+routes, bypasses HTTP proxies and rejects redirects. Container network rules
+stay in effect. When running from source on Bun older than 1.4.2, an HTTP proxy
+environment setting blocks these requests.
+
+Run `pnpm exec tsx packages/client/scripts/codex-http-smoke.ts` with Codex
+installed to test streaming, a shell tool call and resume against a local fixture.
+
 ## Azure OpenAI caller containers
 
 This path supports host-held **API keys only**. Microsoft Entra ID and managed

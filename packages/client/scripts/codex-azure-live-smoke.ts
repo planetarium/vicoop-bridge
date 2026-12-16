@@ -16,6 +16,7 @@ import type { TaskAssignFrame, UpFrame } from '@vicoop-bridge/protocol';
 
 assert.ok(process.env.VICOOP_CODEX_AZURE_ENDPOINT, 'Explicit Azure provider required');
 const selected = await createCodexCredentialReader()();
+assert.ok(selected.secret, "Azure credentials required");
 const image = process.env.VICOOP_SMOKE_IMAGE;
 assert.ok(image, 'Set VICOOP_SMOKE_IMAGE to a pinned Codex caller image');
 const directory = await mkdtemp(join(tmpdir(), 'codex-azure-live-'));
