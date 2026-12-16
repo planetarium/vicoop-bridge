@@ -1,0 +1,17 @@
+{
+  "name": "opencode",
+  "description": "Runs text prompts in a local OpenCode workspace.",
+  "version": "1.0.0",
+  "protocolVersion": "0.3.0",
+  "capabilities": { "streaming": true },
+  "defaultInputModes": ["text/plain"],
+  "defaultOutputModes": ["text/plain"],
+  "skills": [
+    {
+      "id": "coding",
+      "name": "OpenCode",
+      "description": "Answer questions and perform coding tasks in the configured workspace.",
+      "tags": ["coding"]
+    }
+  ]
+}

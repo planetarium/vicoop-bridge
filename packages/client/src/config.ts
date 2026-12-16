@@ -219,6 +219,7 @@ export interface BackendConfigs {
   claude?: ClaudeBackendConfig;
   codex?: CodexBackendConfig;
   openclaw?: OpenclawBackendConfig;
+  opencode?: { cwd?: string };
   'vicoop-codex'?: VicoopCodexBackendConfig;
 }
 
@@ -292,6 +293,7 @@ function asStringArray(v: unknown): string[] | undefined {
 const KNOWN_BACKENDS = new Set([
   'echo',
   'openclaw',
+  'opencode',
   'claude',
   'codex',
   'vicoop-codex',
@@ -413,6 +415,8 @@ function normalizeConfig(raw: Record<string, unknown>): ClientConfig {
         out['vicoop-codex'] = { reasoning };
       }
     }
+    const opencodeCwd = asString(asRecord(backends.opencode)?.cwd);
+    if (opencodeCwd) out.opencode = { cwd: opencodeCwd };
     const ocRaw = asRecord(backends.openclaw);
     if (ocRaw) {
       const url = asString(ocRaw.gateway_url);

@@ -1470,3 +1470,14 @@ test('agent register rejects shared-container cwd/name configuration', async (t)
   }));
   assert.equal(code, 1);
 });
+
+test('agent register persists the OpenCode backend and its host workspace', async t => {
+  const fix = installAgentRegisterFixture(t);
+  const code = await runAgentRegister(agentRegisterArgs({
+    agentId: 'my-opencode', backend: 'opencode', cwd: '/workspace',
+  }));
+  assert.equal(code, 0);
+  const config = readConfig(join(fix.tmpHome, '.vicoop', 'config.json'));
+  assert.equal(config?.backend, 'opencode');
+  assert.deepEqual(config?.backends?.opencode, { cwd: '/workspace' });
+});

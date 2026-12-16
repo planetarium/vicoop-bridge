@@ -1,6 +1,6 @@
 # Install vicoop-bridge-client
 
-Onboarding guide for connecting a local A2A backend (OpenClaw, Claude Code, or
+Onboarding guide for connecting a local A2A backend (OpenClaw, OpenCode, Claude Code, or
 Codex CLI; `echo` is available for testing) to a deployed vicoop-bridge server. The
 first target is a verified foreground `vicoop-client` process on your host
 that bridges inbound A2A traffic at the v0.3 base URL
@@ -9,7 +9,7 @@ that bridges inbound A2A traffic at the v0.3 base URL
 setup is optional once the foreground run works.
 
 Custom backends are described in `docs/design.md` §5. The released client
-currently registers `echo`, `openclaw`, `claude`, and `codex`.
+currently registers `echo`, `openclaw`, `opencode`, `claude`, `codex`, and `vicoop-codex`.
 
 This doc covers the **post-release install path** (the `install.sh`
 one-liner fetching a published `@vicoop-bridge/client@*` bundle). Contrast with:
@@ -55,6 +55,10 @@ one-liner fetching a published `@vicoop-bridge/client@*` bundle). Contrast with:
   `capabilities.streaming: false` on its agent card so A2A callers don't
   request `message/stream` against a backend that can't deliver it;
   task execution still works via the terminal-artifact fallback.
+- For the OpenCode backend, install the native `opencode` executable on the daemon's
+  PATH (supported CLI range `^1.19.6`). Configure a default model and its provider
+  under the daemon's OS account. From the intended workspace, confirm that
+  `opencode run --format json "Reply with OK"` produces a `text` event.
 - For the Claude backend specifically: the local `claude` CLI installed and
   authenticated (`claude --version` should succeed).
 - For the Codex backend specifically: the local `codex` CLI installed and
@@ -498,6 +502,7 @@ Pick the local backend this client should drive (selected by
 
 - `openclaw` — OpenClaw gateway (default `ws://127.0.0.1:18789`)
 - `claude` — local Claude Code CLI
+- `opencode` — local OpenCode CLI
 - `codex` — local Codex CLI
 - `echo` — smoke-test backend
 
@@ -514,7 +519,7 @@ both JSON-RPC and HTTP+JSON on the same `<bridge>/agents/<agent_id>/v1` base
 URL. The unversioned card and endpoint remain A2A v0.3 for existing callers.
 
 Starter cards for the built-in backends (`openclaw.json`, `claude.json`,
-`codex.json`, `echo.json`) live in the source tree under
+`codex.json`, `opencode.json`, `echo.json`) live in the source tree under
 [`packages/client/cards/`](https://github.com/planetarium/vicoop-bridge/tree/main/packages/client/cards) —
 download whichever one you want to base an override on. The native binary
 itself doesn't ship them on disk (the bridge already publishes the
@@ -659,6 +664,29 @@ a pidfile (`vicoop.pid`) and redirects stdout+stderr to a log
 > PID-reuse guard, and signal semantics all differ there) — on Windows run
 > `vicoop-client start` in the foreground under a Windows service manager
 > (e.g. NSSM) instead.
+
+### OpenCode
+
+Register an agent with its host workspace, then start it with the saved configuration:
+
+```sh
+vicoop-client agent register --agent-id my-opencode --backend opencode --cwd /path/to/project
+vicoop-client start
+```
+
+For an existing registration, use `vicoop-client start --backend opencode --cwd /path/to/project`.
+Each text task starts a fresh OpenCode session in that directory (default: the daemon's
+working directory). The process uses the host account's OpenCode configuration and tool
+permissions. Select callers that should have access to this workspace during registration.
+The bridge forwards each finished text block as an A2A artifact and returns the reply
+in the final status. Canceling the task stops its OpenCode process.
+
+From a repository checkout, run the streaming smoke test against the registered agent.
+For a restricted agent, set `A2A_BEARER_TOKEN` to its caller token first.
+
+```sh
+node scripts/opencode-smoke.mjs https://your-bridge/agents/my-opencode
+```
 
 ### OpenClaw-specific knobs
 

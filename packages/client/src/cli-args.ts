@@ -30,7 +30,7 @@ export const DEFAULT_BRIDGE_HTTPS_URL = 'https://vicoop-bridge-server.fly.dev';
 export const SANDBOX_MODES = ['read-only', 'workspace-write', 'danger-full-access'] as const;
 export type CodexSandboxMode = (typeof SANDBOX_MODES)[number];
 
-export const BACKEND_KINDS = ['echo', 'openclaw', 'claude', 'codex', 'vicoop-codex'] as const;
+export const BACKEND_KINDS = ['echo', 'openclaw', 'opencode', 'claude', 'codex', 'vicoop-codex'] as const;
 export type BackendKind = (typeof BACKEND_KINDS)[number];
 
 const BACKEND_RUNTIMES = ['host', 'container'] as const;
@@ -81,7 +81,7 @@ export const daemonFlagsFields = {
 
   // Backend runtime placement (applies to the active --backend)
   cwd: optional(option('--cwd', string({ metavar: 'PATH' }), {
-    description: message`Working directory for the spawned backend process. Only valid with \`--backend claude\` or \`--backend codex\`; pairing with another backend exits non-zero.`,
+    description: message`Working directory for the claude, codex, or opencode backend.`,
   })),
   runtime: optional(option('--runtime', choice([...BACKEND_RUNTIMES]), {
     description: message`Where to run the active backend. \`host\` (default) spawns on the bridge-client host; \`container\` allocates a dedicated Docker container and persistent volumes per authenticated caller. Prepare it with vicoop-client container init claude|codex. Only valid with \`--backend claude\` or \`--backend codex\`.`,
@@ -305,8 +305,8 @@ function pickSandbox(v: string | undefined): CodexSandboxMode | undefined {
 // passing the flag with one of them is almost always an operator typo —
 // surface it as a parse-time error rather than letting the value sit
 // inert.
-const CWD_BACKENDS: ReadonlySet<string> = new Set(['claude', 'codex']);
-const RUNTIME_BACKENDS: ReadonlySet<string> = new Set(['claude', 'codex']);
+export const CWD_BACKENDS: ReadonlySet<string> = new Set(['claude', 'codex', 'opencode']);
+export const RUNTIME_BACKENDS: ReadonlySet<string> = new Set(['claude', 'codex']);
 
 export type MergeClientArgsResult =
   | { ok: true; args: DaemonArgs }
@@ -326,6 +326,7 @@ export function mergeClientArgs(
   // and `backends.codex` carry independent `cwd` / `runtime` keys in config.
   const activeCwd =
     backend === 'claude' ? backends.claude?.cwd
+    : backend === 'opencode' ? backends.opencode?.cwd
     : backend === 'codex' ? backends.codex?.cwd
     : undefined;
   const activeRuntime =
@@ -443,7 +444,7 @@ export function mergeClientArgs(
   }
   if (pick(flags.cwd) && !CWD_BACKENDS.has(backend)) {
     errors.push(
-      `--cwd is not supported by --backend ${backend}; only claude / codex spawn a backend process with a working directory`,
+      `--cwd is not supported by --backend ${backend}; only claude / codex / opencode spawn a backend process with a working directory`,
     );
   }
   if (pick(flags.claudeModel) && backend !== 'claude') {

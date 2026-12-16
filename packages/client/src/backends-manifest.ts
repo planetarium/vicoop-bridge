@@ -47,9 +47,10 @@ export const BACKENDS_MANIFEST: Record<InstallableBackendKind, BackendManifestEn
 // is a host-only backend, so the range is advisory (shown in `info`, NOT gated
 // like the container backends): older 0.3.x–0.6.x still run — they just
 // advertise no window.
-export type HostOnlyBackendKind = 'vicoop-codex';
+export type HostOnlyBackendKind = 'opencode' | 'vicoop-codex';
 
 export const HOST_ONLY_BACKENDS: Record<HostOnlyBackendKind, BackendManifestEntry> = {
+  opencode: { supportedRange: '^1.19.6' },
   'vicoop-codex': { supportedRange: '>=0.7.0' },
 };
 

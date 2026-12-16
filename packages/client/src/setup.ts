@@ -13,6 +13,8 @@ import { choice, integer, string } from '@optique/core/valueparser';
 import { atomicWriteFile, resolveOwnerSession } from './owner-session.js';
 import {
   BACKEND_KINDS,
+  CWD_BACKENDS,
+  RUNTIME_BACKENDS,
   SANDBOX_MODES,
   type BackendKind,
   type CodexSandboxMode,
@@ -89,7 +91,7 @@ export const agentRegisterCmd = command(
     // before any GraphQL call so the operator doesn't end up with a token
     // minted against an incoherent config.
     cwd: optional(option('--cwd', string({ metavar: 'PATH' }), {
-      description: message`Working directory for the spawned backend process. Only valid with --backend claude or --backend codex.`,
+      description: message`Working directory for the claude, codex, or opencode backend.`,
     })),
     runtime: optional(option('--runtime', choice(['host', 'container']), {
       description: message`Where to run the active backend. \`host\` (default) spawns on the bridge-client host; \`container\` creates a dedicated container per authenticated caller; run vicoop-client container init claude|codex after registration before starting. Only valid with --backend claude or --backend codex.`,
@@ -225,12 +227,6 @@ interface BackendDefaultFlags {
   openclawTaskTimeoutMs?: number;
 }
 
-// `--cwd` / `--runtime` / `--runtime-name` are shared across claude and codex
-// (the two backends that actually spawn a per-task child process / have a
-// runtime container profile) — mirrors `CWD_BACKENDS` / `RUNTIME_BACKENDS`
-// in cli-args.ts for the daemon side.
-const SHARED_BACKEND_FLAGS: ReadonlySet<BackendKind> = new Set<BackendKind>(['claude', 'codex']);
-
 interface BuildBackendDefaultsOk {
   ok: true;
   defaults: BackendConfigs | null;
@@ -271,7 +267,7 @@ function readClaudeSettingsFile(path: string): Record<string, unknown> {
 // Validation rules — fail-fast BEFORE registerClient is called so the
 // operator never ends up with a minted token plus an incoherent config:
 //   - Any backend-specific flag requires --backend to be set.
-//   - --cwd / --runtime / --runtime-name require --backend claude|codex.
+//   - --cwd applies to host subprocesses. Runtime selection applies to claude and codex.
 //   - --codex-sandbox requires --backend codex.
 //   - --claude-settings-file requires --backend claude.
 //   - --openclaw-* require --backend openclaw.
@@ -279,10 +275,10 @@ function buildBackendDefaults(
   flags: BackendDefaultFlags,
   backend: BackendKind | null,
 ): BuildBackendDefaultsOk | BuildBackendDefaultsErr {
-  const set: Array<[keyof BackendDefaultFlags, string, ReadonlySet<BackendKind>]> = [
-    ['cwd', '--cwd', SHARED_BACKEND_FLAGS],
-    ['runtime', '--runtime', SHARED_BACKEND_FLAGS],
-    ['runtimeName', '--runtime-name', SHARED_BACKEND_FLAGS],
+  const set: Array<[keyof BackendDefaultFlags, string, ReadonlySet<string>]> = [
+    ['cwd', '--cwd', CWD_BACKENDS],
+    ['runtime', '--runtime', RUNTIME_BACKENDS],
+    ['runtimeName', '--runtime-name', RUNTIME_BACKENDS],
     ['claudeSettingsFile', '--claude-settings-file', new Set<BackendKind>(['claude'])],
     ['codexSandbox', '--codex-sandbox', new Set<BackendKind>(['codex'])],
     ['openclawGateway', '--openclaw-gateway', new Set<BackendKind>(['openclaw'])],
@@ -335,6 +331,9 @@ function buildBackendDefaults(
     if (flags.runtimeName) codex.runtime_name = flags.runtimeName;
     if (flags.codexSandbox) codex.sandbox_mode = flags.codexSandbox;
     return { ok: true, defaults: Object.keys(codex).length > 0 ? { codex } : null };
+  }
+  if (backend === 'opencode') {
+    return { ok: true, defaults: flags.cwd ? { opencode: { cwd: flags.cwd } } : null };
   }
   if (backend === 'openclaw') {
     const openclaw: BackendConfigs['openclaw'] = {};

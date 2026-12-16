@@ -25,7 +25,7 @@ test('host-only backends are disjoint from the container manifest', () => {
 test('info advertises the union of container + host-only backends', () => {
   // `vicoop-client info` reports BACKEND_COMPAT, which must surface
   // vicoop-codex alongside the container-installable claude / codex.
-  const expected = new Set(['claude', 'codex', 'vicoop-codex']);
+  const expected = new Set(['claude', 'codex', 'opencode', 'vicoop-codex']);
   const actual = new Set(Object.keys(BACKEND_COMPAT));
   assert.deepEqual(actual, expected);
 });
