@@ -3113,11 +3113,12 @@ test('non-openai-compat spawn keeps skills intact (no lean-context flags)', asyn
   assert.equal(args.includes('--setting-sources'), false);
 });
 
-test('openai-compat task spawns in the isolation cwd, not the operator cwd', async () => {
+test('openai-compat recreates the isolation cwd before spawning after temp cleanup', async () => {
   // The operator cwd carries CLAUDE.md / project settings / hooks that are
   // off-target for a stateless chat/completions proxy turn; openai-compat
   // spawns are redirected to an empty isolation dir instead.
-  const isolation = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-oai-cwd-'));
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-oai-cwd-'));
+  const isolation = path.join(root, 'isolation');
   try {
     const fake = scriptedSpawn({
       lines: [
@@ -3127,15 +3128,49 @@ test('openai-compat task spawns in the isolation cwd, not the operator cwd', asy
       exitCode: 0,
     });
     const backend = createClaudeBackend({
-      spawn: fake.spawn,
+      spawn(command, args, options) {
+        assert.equal(options.cwd, isolation);
+        assert.ok(statSync(isolation).isDirectory());
+        return fake.spawn(command, args, options);
+      },
       cwd: '/operator/project',
       openaiCompatCwd: isolation,
     });
-    const { emit } = collect();
-    await backend.handle(assignWithOpenAICompat('hi', {}), emit, NEVER);
+    for (const message of ['first', 'second']) {
+      const { emit, frames } = collect();
+      await backend.handle(assignWithOpenAICompat(message, {}), emit, NEVER);
+      assert.equal(frames.at(-1)?.type, 'task.complete');
+      assert.equal(fake.lastChild()?.cwd, isolation);
+      await fs.rmdir(isolation);
+    }
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('openai-compat rejects a redirected isolation cwd and retries on the next request', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-oai-cwd-'));
+  const isolation = path.join(root, 'isolation');
+  const project = path.join(root, 'project');
+  try {
+    await fs.mkdir(project);
+    await fs.symlink(project, isolation, 'junction');
+    const fake = scriptedSpawn({
+      lines: [JSON.stringify({ type: 'result', subtype: 'success', result: 'ok' })],
+    });
+    const backend = createClaudeBackend({ spawn: fake.spawn, cwd: project, openaiCompatCwd: isolation });
+    const first = collect();
+    await backend.handle(assignWithOpenAICompat('first', {}), first.emit, NEVER);
+    assert.equal(first.frames.at(-1)?.type, 'task.fail');
+    assert.ok(!fake.lastChild());
+
+    await fs.unlink(isolation);
+    const second = collect();
+    await backend.handle(assignWithOpenAICompat('second', {}), second.emit, NEVER);
+    assert.equal(second.frames.at(-1)?.type, 'task.complete');
     assert.equal(fake.lastChild()?.cwd, isolation);
   } finally {
-    await fs.rm(isolation, { recursive: true, force: true });
+    await fs.rm(root, { recursive: true, force: true });
   }
 });
 
