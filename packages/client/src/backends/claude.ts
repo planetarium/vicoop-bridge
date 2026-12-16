@@ -1668,13 +1668,18 @@ export function createClaudeBackend(
 ): Backend & { getSendFileMcpServer(): SendFileMcpServer | null } {
   const command = opts.command ?? 'claude';
   const cwd = opts.cwd;
-  const openaiCompatCwd = opts.openaiCompatCwd ?? join(tmpdir(), 'vicoop-bridge-claude-oai');
+  // Service accounts sharing /tmp need separate private directories.
+  const uid = process.geteuid?.();
+  const openaiCompatCwd = opts.openaiCompatCwd ?? join(
+    tmpdir(),
+    uid === undefined ? 'vicoop-bridge-claude-oai' : `vicoop-bridge-claude-oai-${uid}`,
+  );
   // Temp cleanup can remove the directory between spawns. Never run a proxy
   // turn in the operator project if the isolation directory is unavailable.
   const ensureOpenAICompatCwd = () => {
     mkdirSync(openaiCompatCwd, { recursive: true, mode: 0o700 });
     const dir = lstatSync(openaiCompatCwd);
-    if (!dir.isDirectory() || (process.getuid && dir.uid !== process.getuid())) {
+    if (!dir.isDirectory() || (uid !== undefined && dir.uid !== uid)) {
       throw new Error(`Unsafe openai-compat isolation cwd: ${openaiCompatCwd}`);
     }
   };
