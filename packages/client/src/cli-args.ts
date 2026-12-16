@@ -331,6 +331,7 @@ export function mergeClientArgs(
     : undefined;
   const activeRuntime =
     backend === 'claude' ? backends.claude?.runtime
+    : backend === 'opencode' ? backends.opencode?.runtime
     : backend === 'codex' ? backends.codex?.runtime
     : undefined;
   const activeRuntimeName =
@@ -417,7 +418,9 @@ export function mergeClientArgs(
   if (resolved.runtime !== 'container' && (callerOptions?.operatorInstructions !== undefined ||
       callerOptions?.operatorInstructionsFile !== undefined || callerOptions?.systemPrompt !== undefined || callerOptions?.sharedBinds?.length))
     errors.push('caller_runtime.sharedBinds, operatorInstructions, operatorInstructionsFile and systemPrompt require runtime container');
-  if (resolved.runtime === 'container') {
+  if (resolved.runtime === 'container' && !RUNTIME_BACKENDS.has(backend)) {
+    errors.push(`Container runtime is not supported by the ${backend} backend`);
+  } else if (resolved.runtime === 'container') {
     const callerConfig = backend === 'claude' || backend === 'codex' ? resolved.backends?.[backend]?.caller_runtime : undefined;
     if (!CallerRuntimeConfig.safeParse(callerConfig).success) errors.push('container now uses per-caller isolation; run vicoop-client container init claude|codex --config PATH to configure caller_runtime with a pinned image and private stateDirectory (see docs/caller-runtime.md)');
     if (resolved.cwd || resolved.runtimeName) errors.push('container owns its workspace and runtime names');

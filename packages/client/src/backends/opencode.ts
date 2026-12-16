@@ -1,4 +1,5 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import type { Backend, Emit } from '../backend.js';
@@ -8,6 +9,51 @@ import { parseOpenAICompatEnvelope } from './openai-compat.js';
 import {
   buildOpenAICompatUsage, sumOpenAICompatUsage, toProtocolTaskUsage, type OpenAICompatUsage,
 } from './openai-compat-usage.js';
+
+// OpenCode starts shell tools in their own process groups. Terminate the
+// descendants while the CLI still owns them. This also runs during synchronous
+// daemon shutdown, immediately before process.exit().
+function stopOpenCode(child: ChildProcess): void {
+  const pid = child.pid;
+  if (!pid || child.exitCode !== null || child.signalCode !== null) return;
+  if (process.platform === 'win32') {
+    const taskkill = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe');
+    if (spawnSync(taskkill, ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 2000 }).status !== 0) {
+      child.kill('SIGKILL');
+    }
+    return;
+  }
+
+  const signal = (target: number, value: NodeJS.Signals) => {
+    try { process.kill(target, value); }
+    catch { /* A tool may have already exited or changed user. Continue cleaning up its siblings. */ }
+  };
+  signal(-pid, 'SIGSTOP');
+  try {
+    const snapshot = spawnSync('/bin/ps', ['-A', '-o', 'pid=,ppid=,pgid='], {
+      encoding: 'utf8', timeout: 2000, maxBuffer: 8 * 1024 * 1024,
+    });
+    const children = new Map<number, number[]>();
+    const groups = new Set<number>();
+    for (const row of (snapshot.stdout ?? '').trim().split('\n')) {
+      const [id, parent, group] = row.trim().split(/\s+/).map(Number);
+      if (!id || !parent) continue;
+      if (group === id) groups.add(id);
+      const siblings = children.get(parent);
+      if (siblings) siblings.push(id);
+      else children.set(parent, [id]);
+    }
+    const descendants = [...(children.get(pid) ?? [])];
+    for (const id of descendants) {
+      descendants.push(...(children.get(id) ?? []));
+    }
+    for (const id of descendants.reverse()) {
+      signal(groups.has(id) ? -id : id, 'SIGKILL');
+    }
+  } finally {
+    signal(-pid, 'SIGKILL');
+  }
+}
 
 export function createOpenCodeBackend(options: { cwd?: string; command?: string } = {}): Backend {
   return {
@@ -31,29 +77,27 @@ export function createOpenCodeBackend(options: { cwd?: string; command?: string 
       };
       emit({ type: 'task.status', taskId, status: { state: 'working', timestamp: new Date().toISOString() } });
       signal.throwIfAborted();
-      const processGroup = process.platform !== 'win32';
+      const cwd = resolve(options.cwd ?? '.');
       const child = spawn(options.command ?? 'opencode', ['run', '--format', 'json'], {
-        cwd: options.cwd, detached: processGroup, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
+        // OpenCode 1.x consults PWD before process.cwd() to select the project.
+        cwd, env: { ...process.env, PWD: cwd }, detached: process.platform !== 'win32',
+        stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
       });
       let spawnError: Error | undefined;
-      child.on('error', error => { spawnError = error; });
       const closed = new Promise<number | null>(resolve => child.once('close', resolve));
-      const kill = () => {
-        if (!child.pid) return;
-        if (processGroup) {
-          // Tool subprocesses may inherit the CLI's pipes and outlive its parent.
-          try { process.kill(-child.pid, 'SIGKILL'); }
-          catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
-        } else {
-          child.kill('SIGKILL');
-        }
-      };
+      const kill = () => stopOpenCode(child);
       const heartbeat = startLivenessHeartbeat({
         taskId, emit, now: Date.now, lastActivityAt: () => lastActivity,
         isSettled: () => false, isAborted: () => signal.aborted,
       });
       signal.addEventListener('abort', kill, { once: true });
       const output = createInterface({ input: child.stdout, crlfDelay: Infinity });
+      // Bun closes stdout without an end event when spawn fails. Unblock
+      // the line iterator so the daemon can return the startup failure.
+      child.on('error', error => {
+        spawnError = error;
+        output.close();
+      });
       let inputError: Error | undefined;
       child.stdin.on('error', error => { inputError = error; });
       const blocks: string[] = [];
@@ -102,7 +146,7 @@ export function createOpenCodeBackend(options: { cwd?: string; command?: string 
         heartbeat.stop();
         signal.removeEventListener('abort', kill);
         output.close();
-        if (child.exitCode === null && child.signalCode === null) kill();
+        kill();
         await closed;
       }
     },

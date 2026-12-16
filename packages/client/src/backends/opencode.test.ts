@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -37,6 +38,7 @@ const posix = { skip: process.platform === 'win32', timeout: 10_000 };
 test('streams completed OpenCode text blocks and combines them in the final message', posix, async t => {
   const backend = fixture(t, `
     const assert = require('node:assert/strict');
+    assert.equal(require('node:fs').realpathSync(process.env.PWD), process.cwd());
     assert.deepEqual(process.argv.slice(2), ['run', '--format', 'json']);
     assert.equal(require('node:fs').readFileSync(0, 'utf8'), '--help\\n안녕');
     for (const event of [
@@ -78,7 +80,9 @@ test('missing OpenCode executable fails and identifies the spawn error', async (
 
 test('canceling a running OpenCode task stops its process and reports canceled', posix, async t => {
   const backend = fixture(t, `
-    console.log(JSON.stringify({type:'text', part:{text:String(process.pid)}}));
+    const tool = require('node:child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'],
+      { detached: true, stdio: 'ignore' });
+    console.log(JSON.stringify({type:'text', part:{text:String(tool.pid)}}));
     setInterval(() => {}, 1000);
   `);
   const controller = new AbortController();
@@ -94,5 +98,8 @@ test('canceling a running OpenCode task stops its process and reports canceled',
   assert.ok(done?.type === 'task.complete');
   assert.equal(done.status.state, 'canceled');
   assert.ok(pid > 0);
-  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  // PID 1 may reap the orphan asynchronously. A zombie has already exited.
+  const tool = spawnSync('/bin/ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' });
+  assert.ifError(tool.error);
+  assert.match(tool.stdout.trim(), /^(Z.*)?$/);
 });

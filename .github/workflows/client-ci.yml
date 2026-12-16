@@ -76,6 +76,9 @@ jobs:
           node packages/client/scripts/generate-storage-image.mjs
           git diff --exit-code -- packages/client/src/caller-image-assets.ts packages/client/src/caller-storage-assets.ts
 
+      - name: Test OpenCode subprocess lifecycle on Bun
+        run: bun test packages/client/src/backends/opencode.test.ts
+
       - name: Test Bun caller storage and standalone SQLite
         run: |
           bun test packages/client/src/caller-runtime-store.test.ts packages/client/src/caller-container-init.test.ts packages/client/src/caller-storage-manager.test.ts
