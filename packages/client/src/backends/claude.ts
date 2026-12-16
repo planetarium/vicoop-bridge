@@ -1677,10 +1677,21 @@ export function createClaudeBackend(
   // Temp cleanup can remove the directory between spawns. Never run a proxy
   // turn in the operator project if the isolation directory is unavailable.
   const ensureOpenAICompatCwd = () => {
-    mkdirSync(openaiCompatCwd, { recursive: true, mode: 0o700 });
-    const dir = lstatSync(openaiCompatCwd);
-    if (!dir.isDirectory() || (uid !== undefined && dir.uid !== uid)) {
-      throw new Error(`Unsafe openai-compat isolation cwd: ${openaiCompatCwd}`);
+    try {
+      mkdirSync(openaiCompatCwd, { recursive: true, mode: 0o700 });
+      const dir = lstatSync(openaiCompatCwd);
+      if (!dir.isDirectory()) throw new Error('Expected a directory without symlinks');
+      // mkdir does not apply its mode to an existing directory. Reject unsafe
+      // permissions rather than changing a potentially unrelated directory.
+      if (uid !== undefined && (dir.uid !== uid || (dir.mode & 0o777) !== 0o700)) {
+        throw new Error('Expected a directory owned by the current user with mode 0700');
+      }
+    } catch (err) {
+      // The spawn error is forwarded to callers. Keep host paths and uid local.
+      timingLogger.warn?.(
+        `[claude] isolation cwd=${safeToken(openaiCompatCwd)} error=${safeToken(errorMessage(err))}`,
+      );
+      throw new Error('OpenAI-compatible isolation directory unavailable');
     }
   };
   const extraArgs = opts.extraArgs ?? [];

@@ -3148,31 +3148,47 @@ test('openai-compat recreates the isolation cwd before spawning after temp clean
   }
 });
 
-test('openai-compat rejects a redirected isolation cwd and retries on the next request', async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-oai-cwd-'));
-  const isolation = path.join(root, 'isolation');
-  const project = path.join(root, 'project');
-  try {
+for (const obstacle of ['symlink', 'file', 'permissive directory']) {
+  test(`openai-compat rejects a ${obstacle} at the isolation cwd without exposing the path and can recover`, {
+    skip: obstacle === 'permissive directory' && process.platform === 'win32',
+  }, async (t) => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'claude-oai-cwd-'));
+    t.after(() => fs.rm(root, { recursive: true, force: true }));
+    const isolation = path.join(root, 'isolation');
+    const project = path.join(root, 'project');
     await fs.mkdir(project);
-    await fs.symlink(project, isolation, 'junction');
+    if (obstacle === 'symlink') {
+      await fs.symlink(project, isolation, 'junction');
+    } else if (obstacle === 'file') {
+      await fs.writeFile(isolation, '');
+    } else {
+      await fs.mkdir(isolation);
+      await fs.chmod(isolation, 0o770);
+    }
+
     const fake = scriptedSpawn({
       lines: [JSON.stringify({ type: 'result', subtype: 'success', result: 'ok' })],
     });
     const backend = createClaudeBackend({ spawn: fake.spawn, cwd: project, openaiCompatCwd: isolation });
     const first = collect();
     await backend.handle(assignWithOpenAICompat('first', {}), first.emit, NEVER);
-    assert.equal(first.frames.at(-1)?.type, 'task.fail');
+    const failure = first.frames.at(-1);
+    assert.ok(failure?.type === 'task.fail');
+    assert.equal(failure.error.code, 'spawn_failed');
+    assert.equal(failure.error.message, 'OpenAI-compatible isolation directory unavailable');
     assert.ok(!fake.lastChild());
 
-    await fs.unlink(isolation);
+    if (obstacle === 'permissive directory') {
+      await fs.chmod(isolation, 0o700);
+    } else {
+      await fs.unlink(isolation);
+    }
     const second = collect();
     await backend.handle(assignWithOpenAICompat('second', {}), second.emit, NEVER);
     assert.equal(second.frames.at(-1)?.type, 'task.complete');
     assert.equal(fake.lastChild()?.cwd, isolation);
-  } finally {
-    await fs.rm(root, { recursive: true, force: true });
-  }
-});
+  });
+}
 
 test('non-openai-compat task keeps the operator cwd', async () => {
   const fake = scriptedSpawn({
