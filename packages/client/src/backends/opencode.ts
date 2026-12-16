@@ -3,6 +3,7 @@ import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import type { Backend, Emit } from '../backend.js';
+import { createLogger, diagnosticTaskId, type Logger } from '../logger.js';
 import { spawnErrorCategory } from '../process-termination.js';
 import { startLivenessHeartbeat } from './heartbeat.js';
 import { parseOpenAICompatEnvelope } from './openai-compat.js';
@@ -10,12 +11,41 @@ import {
   buildOpenAICompatUsage, sumOpenAICompatUsage, toProtocolTaskUsage, type OpenAICompatUsage,
 } from './openai-compat-usage.js';
 
+// After exit, inherited stdio can remain open in a tool. Give buffered
+// output a chance to drain without tying the task lifetime to that tool.
+const CLOSE_GRACE_MS = 1000;
+const STDERR_TAIL_BYTES = 8192;
+
+function errorCategory(name: unknown, detail: string, status?: number): string {
+  if (name === 'ProviderAuthError' || status === 401 || status === 403 ||
+      /API key is missing|missing API key|invalid API key|authentication (?:failed|is missing)/i.test(detail)) return 'provider-auth';
+  if (name === 'ProviderModelNotFoundError' || /model not found|ProviderModelNotFoundError/i.test(detail)) return 'model-not-found';
+  if (name === 'ProviderInitError' || /failed to initialize provider/i.test(detail)) return 'provider-init';
+  if (name === 'ConfigInvalidError' || name === 'ConfigJsonError' ||
+      /configuration is invalid|not valid JSON\(C\)/i.test(detail)) return 'invalid-config';
+  if (name === 'APIError' || status !== undefined) return 'provider-api';
+  return 'unknown';
+}
+
 // OpenCode starts shell tools in their own process groups. Terminate the
 // descendants while the CLI still owns them. This also runs during synchronous
 // daemon shutdown, immediately before process.exit().
 function stopOpenCode(child: ChildProcess): void {
   const pid = child.pid;
-  if (!pid || child.exitCode !== null || child.signalCode !== null) return;
+  if (!pid) return;
+  if (child.exitCode !== null || child.signalCode !== null) {
+    // A group can still hold our pipes after its leader exits. During the
+    // bounded drain window, signal it only if the PID hasn't been reassigned.
+    if (process.platform !== 'win32') {
+      try { process.kill(pid, 0); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
+          try { process.kill(-pid, 'SIGKILL'); } catch { /* group already gone */ }
+        }
+      }
+    }
+    return;
+  }
   if (process.platform === 'win32') {
     const taskkill = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe');
     if (spawnSync(taskkill, ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 2000 }).status !== 0) {
@@ -55,7 +85,8 @@ function stopOpenCode(child: ChildProcess): void {
   }
 }
 
-export function createOpenCodeBackend(options: { cwd?: string; command?: string } = {}): Backend {
+export function createOpenCodeBackend(options: { cwd?: string; command?: string; logger?: Pick<Logger, 'warn'> } = {}): Backend {
+  const logger = options.logger ?? createLogger();
   return {
     name: 'opencode',
     async handle({ taskId, message }, send, signal) {
@@ -81,22 +112,62 @@ export function createOpenCodeBackend(options: { cwd?: string; command?: string 
       const child = spawn(options.command ?? 'opencode', ['run', '--format', 'json'], {
         // OpenCode 1.x consults PWD before process.cwd() to select the project.
         cwd, env: { ...process.env, PWD: cwd }, detached: process.platform !== 'win32',
-        stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
       });
+      const output = createInterface({ input: child.stdout, crlfDelay: Infinity });
+      let stderrTail = Buffer.alloc(0);
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderrTail = Buffer.concat([stderrTail, chunk.subarray(-STDERR_TAIL_BYTES)]).subarray(-STDERR_TAIL_BYTES);
+      });
+      const warnFailure = (error?: { name?: unknown; data?: { statusCode?: unknown; message?: unknown } }) => {
+        const rawStatus = error?.data?.statusCode;
+        const status = typeof rawStatus === 'number' && Number.isInteger(rawStatus) && rawStatus >= 400 && rawStatus <= 599
+          ? rawStatus : undefined;
+        const detail = typeof error?.data?.message === 'string' ? error.data.message.slice(0, STDERR_TAIL_BYTES) : '';
+        const category = errorCategory(error?.name, detail + '\n' + stderrTail.toString('utf8'), status);
+        // Both the event and stderr can contain prompts, credentials or response bodies.
+        logger.warn(`OpenCode taskId=${diagnosticTaskId(taskId)} category=${category}` +
+          (status === undefined ? '' : ` httpStatus=${status}`));
+      };
+
       let spawnError: Error | undefined;
-      const closed = new Promise<number | null>(resolve => child.once('close', resolve));
-      const kill = () => stopOpenCode(child);
+      let deadline: ReturnType<typeof setTimeout> | undefined;
+      let ended = false;
+      let stopping = false;
+      let finish!: (code: number | null) => void;
+      const closed = new Promise<number | null>(resolve => { finish = resolve; });
+      child.once('close', code => { ended = true; finish(code); });
+      const closePipes = () => {
+        output.close();
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+      };
+      const boundClose = () => {
+        deadline ??= setTimeout(() => {
+          ended = true;
+          closePipes();
+          finish(child.exitCode);
+        }, CLOSE_GRACE_MS);
+      };
+      child.once('exit', boundClose);
+      const stop = () => {
+        if (stopping || ended) return;
+        stopping = true;
+        stopOpenCode(child);
+        closePipes();
+        boundClose();
+      };
       const heartbeat = startLivenessHeartbeat({
         taskId, emit, now: Date.now, lastActivityAt: () => lastActivity,
         isSettled: () => false, isAborted: () => signal.aborted,
       });
-      signal.addEventListener('abort', kill, { once: true });
-      const output = createInterface({ input: child.stdout, crlfDelay: Infinity });
-      // Bun closes stdout without an end event when spawn fails. Unblock
-      // the line iterator so the daemon can return the startup failure.
+      signal.addEventListener('abort', stop, { once: true });
+      // Bun closes stdout without an end event when spawn fails.
       child.on('error', error => {
         spawnError = error;
-        output.close();
+        closePipes();
+        boundClose();
       });
       let inputError: Error | undefined;
       child.stdin.on('error', error => { inputError = error; });
@@ -111,7 +182,7 @@ export function createOpenCodeBackend(options: { cwd?: string; command?: string 
           try { event = JSON.parse(line); }
           catch { throw new Error('OpenCode returned invalid JSON output'); }
           if (event?.type === 'error') {
-            // Provider error details can contain request bodies and credentials.
+            warnFailure(event.error);
             throw new Error('OpenCode reported a session error');
           }
           if (event?.type === 'step_finish') {
@@ -135,7 +206,10 @@ export function createOpenCodeBackend(options: { cwd?: string; command?: string 
         const code = await closed;
         signal.throwIfAborted();
         if (spawnError) throw new Error(`Failed to start OpenCode (${spawnErrorCategory(spawnError)})`);
-        if (code !== 0) throw new Error(`OpenCode exited with ${code === null ? 'a signal' : 'code ' + code}`);
+        if (code !== 0) {
+          warnFailure();
+          throw new Error(`OpenCode exited with ${code === null ? 'a signal' : 'code ' + code}`);
+        }
         if (inputError) throw new Error('Failed to deliver the prompt to OpenCode');
         if (!blocks.length) throw new Error('OpenCode exited without a text response');
         emit({ type: 'task.complete', taskId, usage: toProtocolTaskUsage(usage), status: {
@@ -144,10 +218,10 @@ export function createOpenCodeBackend(options: { cwd?: string; command?: string 
         } });
       } finally {
         heartbeat.stop();
-        signal.removeEventListener('abort', kill);
-        output.close();
-        kill();
+        signal.removeEventListener('abort', stop);
+        stop();
         await closed;
+        clearTimeout(deadline);
       }
     },
   };

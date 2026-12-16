@@ -679,7 +679,14 @@ Each text task starts a fresh OpenCode session in that directory (default: the d
 working directory). The process uses the host account's OpenCode configuration and tool
 permissions. Select callers that should have access to this workspace during registration.
 The bridge forwards each finished text block as an A2A artifact and returns the reply
-in the final status. Canceling the task stops its OpenCode process.
+in the final status. Canceling the task stops its OpenCode process and releases
+the daemon's output pipes. If OpenCode exits while another process holds a pipe,
+the daemon allows up to one second for buffered output to drain.
+
+On a provider or configuration failure, the daemon logs a category such as
+`provider-auth`, `model-not-found`, or `invalid-config` and the upstream HTTP
+error status when available. An unrecognized cause is logged as `unknown`.
+Only the category and status accompany the task ID in this diagnostic.
 
 From a repository checkout, run the streaming smoke test against the registered agent.
 For a restricted agent, set `A2A_BEARER_TOKEN` to its caller token first.
