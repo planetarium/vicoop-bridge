@@ -1,5 +1,16 @@
 # @vicoop-bridge/client
 
+## 0.58.0
+
+### Minor Changes
+
+- 698248c: Allow operators to opt into unauthenticated Codex Responses HTTP on a pinned loopback or RFC 1918 endpoint over a trusted isolated link.
+- 5cd352f: Serve text tasks through a locally installed OpenCode CLI with `--backend opencode` and an optional workspace selected by `--cwd`.
+
+### Patch Changes
+
+- a937f4f: Recreate Claude's OpenAI-compatible working directory after temporary file cleanup. If isolation cannot be established, fail the request instead of running in the operator's project.
+
 ## 0.57.0
 
 ### Minor Changes
