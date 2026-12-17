@@ -1,6 +1,7 @@
 import claudeCard from '../cards/claude.json' with { type: 'json' };
 import codexCard from '../cards/codex.json' with { type: 'json' };
 import echoCard from '../cards/echo.json' with { type: 'json' };
+import opencodeCard from '../cards/opencode.json' with { type: 'json' };
 import openclawCard from '../cards/openclaw.json' with { type: 'json' };
 import vicoopCodexCard from '../cards/vicoop-codex.json' with { type: 'json' };
 
@@ -17,6 +18,7 @@ export const BUNDLED_CARDS: Record<string, unknown> = {
   codex: codexCard,
   echo: echoCard,
   openclaw: openclawCard,
+  opencode: opencodeCard,
   'vicoop-codex': vicoopCodexCard,
 };
 

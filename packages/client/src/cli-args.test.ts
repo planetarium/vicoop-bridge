@@ -779,3 +779,11 @@ test('asset mounts and operator prompts require their supported effective runtim
     assert.equal(mergeClientArgs({token:'t',agentId:'a',backend:'codex',runtime:'host'},config).ok,false);
   }
 });
+
+test('saved OpenCode container runtime cannot fall back to host execution', () => {
+  const result = mergeClientArgs({ token: 't', agentId: 'a' }, {
+    backend: 'opencode', backends: { opencode: { runtime: 'container' } },
+  });
+  assert.equal(result.ok, false);
+  if (!result.ok) assert.match(result.errors.join(' '), /Container runtime is not supported by the opencode backend/);
+});

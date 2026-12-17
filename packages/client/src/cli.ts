@@ -22,6 +22,7 @@ import { string } from '@optique/core/valueparser';
 import { run } from '@optique/run';
 import { Client } from './client.js';
 import { echoBackend } from './backends/echo.js';
+import { createOpenCodeBackend } from './backends/opencode.js';
 import { createOpenclawBackend } from './backends/openclaw.js';
 import { createClaudeBackend } from './backends/claude.js';
 import { loadClaudeModelCatalog } from './backends/claude-models.js';
@@ -383,6 +384,8 @@ async function pickBackend(name: string, args: Args): Promise<PickedBackend> {
   switch (name) {
     case 'echo':
       return { backend: echoBackend };
+    case 'opencode':
+      return { backend: createOpenCodeBackend({ cwd: args.cwd }) };
     case 'openclaw': {
       // openclaw's persona / system prompt lives in the gateway-side config
       // (`/data/openclaw.json`), not in a per-message field on `chat.send`.
@@ -478,7 +481,7 @@ async function pickBackend(name: string, args: Args): Promise<PickedBackend> {
       };
     default:
       throw new Error(
-        `unknown backend: ${name} (supported: echo, openclaw, claude, codex, vicoop-codex)`,
+        `unknown backend: ${name} (supported: echo, openclaw, opencode, claude, codex, vicoop-codex)`,
       );
   }
 }
@@ -921,7 +924,7 @@ async function main(): Promise<void> {
   // successfully-parsed subcommand.
   const parsed = run(cli, {
     programName: 'vicoop-client',
-    brief: message`A2A bridge client daemon. Connects a local backend (echo, openclaw, claude, codex) to a deployed vicoop-bridge server.`,
+    brief: message`A2A bridge client daemon. Connects a local backend to a deployed vicoop-bridge server.`,
     // Both `--help`/`-h` and the `help` subcommand. The explicit `names`
     // list enables the `-h` short alias optique doesn't register by
     // default. Same for `--version`/`-v`.
