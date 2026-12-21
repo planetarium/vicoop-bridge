@@ -643,6 +643,14 @@ CREATE TABLE IF NOT EXISTS infra.a2a_tasks (
   updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- The claim and initial task commit together. Retention frees the message ID.
+CREATE TABLE IF NOT EXISTS infra.a2a_initial_messages (
+  message_key TEXT PRIMARY KEY,
+  fingerprint TEXT NOT NULL,
+  task_id TEXT UNIQUE NOT NULL REFERENCES infra.a2a_tasks(task_id)
+    ON DELETE CASCADE ON UPDATE CASCADE DEFERRABLE INITIALLY DEFERRED
+);
+
 -- Existing installations predate per-agent task ownership. Leave legacy rows
 -- unowned (and therefore invisible to every scoped A2A handler); their owning
 -- agent cannot be recovered reliably from task_json.

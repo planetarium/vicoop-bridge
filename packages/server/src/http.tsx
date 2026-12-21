@@ -1468,9 +1468,14 @@ export function createHttpApp(opts: ServerHttpOptions): Hono {
   // Also opens this request's execution-writer scope (execution-marker.ts):
   // task-store writes are tied to the execution the request dispatches.
   const listAccessMw: MiddlewareHandler = async (c, next) => {
+    const agentId = getAgentConn(c).agentId;
+    const caller = getCaller(c);
     await executionWriter.run({}, () => taskListAccess.run({
-      agentId: getAgentConn(c).agentId,
-      principalId: getCaller(c)?.principalId,
+      agentId,
+      principalId: caller?.principalId,
+      canReplay: async taskId => (await authorizeTokenExchangeOperation(
+        opts.db, agentId, caller, { kind: 'task', name: 'task.read', taskId }, tokenExchangeResourceProfiles,
+      )).ok,
     }, next));
   };
   app.post('/agents/:id', authMw, listAccessMw, async (c) => {

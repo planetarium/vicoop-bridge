@@ -6,6 +6,7 @@ export const PUBLIC_TASK_PROFILE = 'vicoop:public-task:v1';
 export interface TaskListAccess {
   agentId: string;
   principalId?: string;
+  canReplay?: (taskId: string) => Promise<boolean>;
 }
 
 // Cached SDK handlers are shared by concurrent callers. Never put the current

@@ -1,16 +1,18 @@
 import { operationGrantIsActive } from './operation-callers.js';
-import { randomUUID } from 'node:crypto';
+import { canonicalJson } from './canonical-json.js';
+import { createHash, randomUUID } from 'node:crypto';
 import type {
   Artifact,
   Task,
   Message,
   CreateTaskParams,
+  SendMessageParams,
   ListTasksParams,
   ListTasksResult,
   TaskUpdate,
   TaskStore,
 } from '@a2x/sdk';
-import { TaskState, TERMINAL_STATES } from '@a2x/sdk';
+import { InvalidParamsError, TaskNotFoundError, TaskState, TERMINAL_STATES } from '@a2x/sdk';
 import { normalizeTaskParts } from './parts.js';
 import { ByteBudgetGate, artifactBytes, sharedArtifactWriteGate } from './artifact-write-gate.js';
 import { blobRefArtifactIds, hasBlobRefs, rehydrateTaskArtifacts } from './artifact-blob-store.js';
@@ -260,34 +262,81 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
     this.artifactWriteGate = options?.artifactWriteGate ?? sharedArtifactWriteGate();
   }
 
-  async createTask(params: CreateTaskParams): Promise<Task> {
-    const authorizationBinding = authorizationBindingFromMetadata(params.metadata);
-    const task: Task = {
+  // Hook in patches/@a2x__sdk@0.25.1.patch. Returning a replay must bypass
+  // the SDK's WORKING write, push registration and executor, even for SSE.
+  async resolveInitialMessage({ message, metadata }: SendMessageParams): Promise<Task | { replayedTask: Task }> {
+    const params = { contextId: message.contextId, metadata };
+    const access = this.listAccess?.();
+    // Anonymous requests have no trustworthy caller namespace. Never share
+    // their results by message ID, even when a principal appears in the body.
+    if (!access?.principalId || access.agentId !== this.ownerAgent || !access.canReplay ||
+        typeof message.messageId !== 'string' || !message.messageId) {
+      return this.createTask(params);
+    }
+    const binding = authorizationBindingFromMetadata(metadata);
+    const digest = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
+    const key = digest([this.ownerAgent, access.principalId, binding.actorId, binding.profileId,
+      binding.authorizationKey, message.messageId]);
+    // Include context and execution metadata, excluding server-injected
+    // credentials and delivery options such as blocking/historyLength.
+    const fingerprint = digest([stripMessageMetadata(message), stripTaskMetadata(metadata)]);
+    const task = this.newTask(params);
+    const previous = await this.sql.begin(async tx => {
+      const inserted = await tx`
+        INSERT INTO infra.a2a_initial_messages (message_key, fingerprint, task_id)
+        VALUES (${key}, ${fingerprint}, ${task.id})
+        ON CONFLICT DO NOTHING RETURNING task_id`;
+      if (inserted.length) {
+        await this.insertTask(task, binding, tx);
+        return null;
+      }
+      // A fresh statement sees the winner after ON CONFLICT waited for it.
+      const [row] = await tx<{ task_id: string; fingerprint: string }[]>`
+        SELECT task_id, fingerprint FROM infra.a2a_initial_messages WHERE message_key = ${key}`;
+      if (!row) throw new TaskNotFoundError('Task not found');
+      return row;
+    });
+    if (!previous) return task;
+    if (!await access.canReplay(previous.task_id)) throw new TaskNotFoundError('Task not found');
+    if (previous.fingerprint !== fingerprint) {
+      throw new InvalidParamsError('messageId already used with different content or context');
+    }
+    const replayedTask = await this.getTask(previous.task_id);
+    if (!replayedTask) throw new TaskNotFoundError('Task not found');
+    return { replayedTask };
+  }
+
+  private newTask(params: CreateTaskParams): Task {
+    return {
       id: randomUUID(),
       contextId: params.contextId ?? randomUUID(),
       status: { state: TaskState.SUBMITTED, timestamp: new Date().toISOString() },
       // A caller cannot pre-seed the server-owned dispatch marker.
       metadata: withExecutionMarker(stripTaskMetadata(params.metadata), undefined),
     };
-    const grant = authorizationBinding.operationGrantKey;
-    if (grant && this.ownerAgent !== undefined) {
-      // Serialize the initial grant binding with allowlist edits. Later task
-      // writes must never restore a grant cleared by revocation.
-      const agentId = this.ownerAgent;
-      await this.sql.begin(async tx => {
-        const [agent] = await tx<{ allowed_callers: string[] }[]>`
-          SELECT allowed_callers FROM agents WHERE id = ${agentId} FOR SHARE`;
-        const allowed = agent && operationGrantIsActive(grant, agent.allowed_callers);
-        await this.writeTask(task, tx, {
-          ...authorizationBinding, operationGrantKey: allowed ? grant : undefined,
-        });
-      });
+  }
+
+  async createTask(params: CreateTaskParams): Promise<Task> {
+    const binding = authorizationBindingFromMetadata(params.metadata);
+    const task = this.newTask(params);
+    if (binding.operationGrantKey && this.ownerAgent !== undefined) {
+      await this.sql.begin(tx => this.insertTask(task, binding, tx));
     } else {
-      await this.writeTask(task, this.sql, authorizationBinding);
+      await this.writeTask(task, this.sql, binding);
     }
-    // A freshly-created task is SUBMITTED, never terminal, so retention is a
-    // no-op here — skip it entirely.
     return task;
+  }
+
+  private async insertTask(task: Task, binding: TaskAuthorizationBinding, tx: postgres.TransactionSql) {
+    const grant = binding.operationGrantKey;
+    if (grant && this.ownerAgent !== undefined) {
+      // Serialize the initial grant binding with allowlist edits.
+      const [agent] = await tx<{ allowed_callers: string[] }[]>`
+        SELECT allowed_callers FROM agents WHERE id = ${this.ownerAgent} FOR SHARE`;
+      const allowed = agent && operationGrantIsActive(grant, agent.allowed_callers);
+      binding = { ...binding, operationGrantKey: allowed ? grant : undefined };
+    }
+    await this.writeTask(task, tx, binding);
   }
 
   // Rehydrate a task's offloaded file-artifact bytes (artifact-blob-store.ts)

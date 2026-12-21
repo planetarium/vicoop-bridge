@@ -44,6 +44,7 @@ test('task access is bound to the authenticated caller across transports (issue 
   const principals = [0, 1, 2].map(() => `eth:0x${randomUUID().replaceAll('-', '')}00000000`);
   const issued: Awaited<ReturnType<typeof issueSessionToken>>[] = [];
   const assignments: TaskAssignFrame[] = [];
+  let hold: Promise<void> | undefined;
   let publicAgent = false;
   let useCallerRuntime = true;
   function buildApp() {
@@ -61,7 +62,8 @@ test('task access is bound to the authenticated caller across transports (issue 
           const frame = JSON.parse(raw) as TaskAssignFrame;
           if (frame.type !== 'task.assign') return;
           assignments.push(frame);
-          queueMicrotask(() => {
+          queueMicrotask(async () => {
+            await hold;
             const binding = registry.getBinding(frame.taskId)!;
             binding.sink.pushArtifact({ taskId: frame.taskId, contextId: frame.contextId,
               artifact: { artifactId: 'artifact', parts: [{ text: 'private-artifact' }] } });
@@ -345,6 +347,83 @@ test('task access is bound to the authenticated caller across transports (issue 
       }
     });
 
+    await t.test('initial message retries share one dispatch across bindings and handlers (#665)', async () => {
+      const count = assignments.length;
+      const message = { messageId: randomUUID(), contextId: randomUUID(), role: 'ROLE_USER', parts: [{ text: 'A' }] };
+      const http = (input = message, stream = false) =>
+        app.request(`/agents/${agentId}/v1/message:${stream ? 'stream' : 'send'}`, {
+          method: 'POST', headers: { ...headers(0), 'Content-Type': 'application/a2a+json' },
+          body: JSON.stringify({ message: input }),
+        });
+      const sendHttp = async (input = message) => {
+        const response = await http(input);
+        const body = await response.json() as { task: Task };
+        assert.ok(body.task?.id, JSON.stringify(body));
+        return body.task;
+      };
+      // Keep the winner blocked until a duplicate has returned its snapshot.
+      let finish!: () => void;
+      hold = new Promise<void>(resolve => { finish = resolve; });
+      const requests = Array.from({ length: 8 }, () => sendHttp());
+      const timeout = setTimeout(finish, 5000);
+      try {
+        const first = await Promise.race(requests);
+        assert.match(first.status.state, /SUBMITTED|WORKING/);
+      } finally {
+        clearTimeout(timeout);
+        finish();
+        hold = undefined;
+      }
+      const tasks = await Promise.all(requests);
+      const id = tasks[0]!.id;
+      assert.deepEqual(new Set(tasks.map(task => task.id)), new Set([id]));
+      assert.equal(assignments.length, count + 1);
+      app = buildApp();
+      const completed = await sendHttp();
+      assert.equal(completed.id, id);
+      assert.equal(completed.status.state, 'TASK_STATE_COMPLETED');
+      for (const v1 of [false, true]) {
+        const params = { message: { ...message, role: v1 ? 'ROLE_USER' : 'user' } };
+        const result = await rpc(3, v1 ? 'SendMessage' : 'message/send', params, v1);
+        assert.match(await result.text(), new RegExp(id));
+        const stream = await rpc(0, v1 ? 'SendStreamingMessage' : 'message/stream', params, v1);
+        assert.match(await stream.text(), new RegExp(id));
+      }
+      assert.match(await (await http(message, true)).text(), new RegExp(id));
+      for (const change of [{ parts: [{ text: 'B' }] }, { contextId: randomUUID() }]) {
+        assert.equal((await http({ ...message, ...change })).status, 400);
+      }
+      await sql`UPDATE infra.a2a_tasks SET authorization_revoked_at=now() WHERE task_id=${id}`;
+      assert.equal((await http()).status, 404);
+      assert.equal(assignments.length, count + 1);
+      assert.notEqual((await sendHttp({ ...message, messageId: randomUUID() })).id, id);
+      for (const [caller, agent] of [[1, agentId], [0, otherAgent]] as const) {
+        const response = await rpc(caller, 'SendMessage', { message }, true, agent);
+        const body = await response.json() as { result: Task };
+        assert.ok(body.result.id);
+        assert.notEqual(body.result.id, id);
+      }
+      assert.equal(assignments.length, count + 4);
+
+      const streamed = { ...message, messageId: randomUUID() };
+      const events = await (await http(streamed, true)).text();
+      const streamId = assignments.at(-1)!.taskId;
+      assert.match(events, new RegExp(streamId));
+      assert.equal((await sendHttp(streamed)).id, streamId);
+      assert.equal(assignments.length, count + 5);
+
+      // Explicit continuations (including payment hand-offs) bypass the
+      // initial-message key even if a client reuses the message ID.
+      const pending = await store.createTask({ contextId: message.contextId, metadata: { _principalId: principals[0] } });
+      await store.updateTask(pending.id, { status: { state: TaskState.INPUT_REQUIRED } });
+      const continuation = await rpc(0, 'message/send', { message: {
+        ...message, role: 'user', contextId: pending.contextId, taskId: pending.id,
+      }, configuration: { blocking: true } });
+      assert.match(await continuation.text(), new RegExp(pending.id));
+      assert.equal(assignments.at(-1)!.taskId, pending.id);
+      assert.equal(assignments.length, count + 6);
+    });
+
     await t.test('fresh handler caches and host mode keep the ownership boundary', async () => {
       useCallerRuntime = false;
       app = buildApp();
@@ -361,6 +440,10 @@ test('task access is bound to the authenticated caller across transports (issue 
       app = buildApp();
       await denied(await rpc(undefined, 'tasks/get', { id: a.id }));
       await denied(await rpc(undefined, 'tasks/get', { id: legacy.id }));
+      const anonymous = { message: { messageId: randomUUID(), role: 'user', parts: [{ text: 'anonymous' }] } };
+      const unowned = await Promise.all([0, 1].map(async () =>
+        (await (await rpc(undefined, 'message/send', anonymous)).json() as { result: Task }).result.id));
+      assert.notEqual(unowned[0], unowned[1]);
       const publicTask = await send(undefined, 'public-context');
       assert.equal((await rpc(undefined, 'tasks/get', { id: publicTask.id })).status, 200);
       for (const caller of [undefined, 0]) {

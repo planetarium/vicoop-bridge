@@ -28,7 +28,8 @@
   },
   "pnpm": {
     "patchedDependencies": {
-      "@optique/core@1.0.2": "patches/@optique__core@1.0.2.patch"
+      "@optique/core@1.0.2": "patches/@optique__core@1.0.2.patch",
+      "@a2x/sdk@0.25.1": "patches/@a2x__sdk@0.25.1.patch"
     }
   }
 }
