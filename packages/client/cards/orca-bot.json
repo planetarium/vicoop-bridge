@@ -1,0 +1,12 @@
+{
+  "name": "Orca Bot",
+  "description": "Send text to a dedicated Orca Bot chat and receive its final answer.",
+  "version": "0.1.0",
+  "protocolVersion": "0.3.0",
+  "capabilities": { "streaming": false },
+  "defaultInputModes": ["text/plain"],
+  "defaultOutputModes": ["text/plain"],
+  "skills": [
+    { "id": "chat", "name": "Chat", "description": "Continue the dedicated conversation.", "tags": ["text"] }
+  ]
+}

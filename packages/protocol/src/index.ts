@@ -638,6 +638,8 @@ export const TaskAssignFrame = z.object({
   managedInputIndices: z.array(z.number().int().nonnegative()).max(16).optional(),
   operationNames: z.array(z.string()).optional(),
   caller: CallerContext.optional(),
+  // Set by the gateway only for a single direct grant matching the caller.
+  singleCaller: z.literal(true).optional(),
   executionScope: ExecutionScopeV1.optional(),
 });
 

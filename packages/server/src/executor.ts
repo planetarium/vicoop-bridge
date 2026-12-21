@@ -810,6 +810,10 @@ export class WSForwardingExecutor extends AgentExecutor {
         ...(message.extensions !== undefined ? { requestedExtensions: message.extensions } : {}),
         ...(operationNames?.length ? { operationNames } : {}),
         ...(caller !== undefined ? { caller } : {}),
+        ...(admittedConnection?.backendKind === 'orca-bot' && sameRegistration() &&
+          admittedConnection.allowedCallers.length === 1 && principalId &&
+          admittedConnection.allowedCallers[0] === principalId && !actorId &&
+          !authorizationProfile ? { singleCaller: true as const } : {}),
         ...(executionScope !== undefined ? { executionScope } : {}),
       });
       return true;

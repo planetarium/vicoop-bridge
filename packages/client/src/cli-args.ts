@@ -30,7 +30,7 @@ export const DEFAULT_BRIDGE_HTTPS_URL = 'https://vicoop-bridge-server.fly.dev';
 export const SANDBOX_MODES = ['read-only', 'workspace-write', 'danger-full-access'] as const;
 export type CodexSandboxMode = (typeof SANDBOX_MODES)[number];
 
-export const BACKEND_KINDS = ['echo', 'openclaw', 'opencode', 'claude', 'codex', 'vicoop-codex'] as const;
+export const BACKEND_KINDS = ['echo', 'orca-bot', 'openclaw', 'opencode', 'claude', 'codex', 'vicoop-codex'] as const;
 export type BackendKind = (typeof BACKEND_KINDS)[number];
 
 const BACKEND_RUNTIMES = ['host', 'container'] as const;
@@ -412,6 +412,7 @@ export function mergeClientArgs(
   // overlay are silently dropped above by the active-backend-scoped
   // lookup, which is the correct behaviour for that source.
   const errors: string[] = [];
+  if (backend === 'orca-bot' && resolved.card) errors.push('orca-bot requires its bundled card');
   if (backend === 'codex' && backends.codex?.settings !== undefined && resolved.runtime !== 'container')
     errors.push('backends.codex.settings requires runtime container');
   const callerOptions = backend === 'claude' || backend === 'codex' ? resolved.backends?.[backend]?.caller_runtime : undefined;

@@ -214,3 +214,16 @@ test('fetchUriToBytes: allow public IPv6 and public IPv4 via the well-known NAT6
     assert.equal(file.bytes, 'ZGF0YQ==');
   }
 });
+
+test('opaque managed downloads accept binary data without changing image defaults', async () => {
+  const policy = {
+    fetchImplForTest: async () => new Response(new Uint8Array([0, 255]), {
+      headers: { 'content-type': 'application/octet-stream' },
+    }),
+    resolveHost: async () => PUBLIC_IP,
+  };
+  const url = 'https://example.com/result.bin';
+  await assert.rejects(fetchUriToBytes(url, undefined, policy, NEVER), { code: 'fetch_mime_mismatch' });
+  const file = await fetchUriToBytes(url, undefined, { ...policy, opaqueFile: true }, NEVER);
+  assert.equal(file.bytes, 'AP8=');
+});

@@ -13,6 +13,7 @@ Docs:
 - [`docs/local-testing.md`](./docs/local-testing.md) — running both bridge and client from source
 - [`docs/oauth-federation.md`](./docs/oauth-federation.md) — direct-Connector OAuth federation, policy, and task continuity
 - [`docs/manage-federated-callers.md`](./docs/manage-federated-callers.md) — operator guide for allowing, verifying, rotating, and removing exact federated callers
+- [`docs/orca-bot.md`](./docs/orca-bot.md) — dedicated local and paired Orca Bot chats
 - [`docs/openclaw-e2e.md`](./docs/openclaw-e2e.md) — exercising the `openclaw` backend directly against the gateway Docker image
 - [`docs/claude-telemetry.md`](./docs/claude-telemetry.md) — observability for the `claude` backend: what the journal already reports, and collecting the CLI's OTEL stream
 
@@ -62,5 +63,5 @@ bundle being released:
 
 ## Status
 
-Active development. The client currently ships `echo`, `openclaw`, `claude`,
+Active development. The client currently ships `echo`, `orca-bot`, `openclaw`, `claude`,
 and `codex` backends.

@@ -1908,3 +1908,35 @@ test('a transfer during task marker persistence cannot receive a signed input UR
   assert.equal(registry.getBinding(task.id), undefined);
   assert.equal(socket.sent.some(raw => parseDownFrame(raw).type === 'task.assign'), false);
 });
+
+test('Orca Bot assignments attest only a sole matching direct grant', async () => {
+  for (const allowedCallers of [[], ['apikey:bob'], ['apikey:alice', 'apikey:bob'], ['apikey:alice']]) {
+    const { ws, sent } = makeWsCapture();
+    const registry = new Registry();
+    registry.registerAgent({
+      agentId: 'orca', clientId: 'client', ownerPrincipal: 'eth:0x0', agentCard: makeAgentCard(),
+      backendKind: 'orca-bot', allowedCallers, ws, connectedAt: 0,
+      protocolCapabilities: [CALLER_CONTEXT_V2_CAPABILITY, TASK_REPLAY_CAPABILITY],
+    });
+    const executor = new WSForwardingExecutor('orca', registry, noopTaskStore());
+    const stream = executor.executeStream({
+      id: 't', contextId: 'ctx', status: { state: TaskState.SUBMITTED },
+    } as Task, {
+      role: 'user', parts: [{ kind: 'text', text: 'hi' }], messageId: 'm',
+      metadata: { _principalId: 'apikey:alice', singleCaller: true },
+    } as unknown as Message);
+    const first = stream.next();
+    const frame = parseDownFrame(sent[0]!);
+    assert.ok(frame.type === 'task.assign');
+    assert.equal(frame.singleCaller, allowedCallers.length === 1 && allowedCallers[0] === 'apikey:alice' ? true : undefined);
+    assert.deepEqual(frame.caller, { principal: { id: 'apikey:alice' } });
+    const binding = registry.getBinding('t')!;
+    binding.sink.pushStatus({
+      taskId: 't', contextId: 'ctx', final: true,
+      status: { state: TaskState.COMPLETED, timestamp: new Date().toISOString() },
+    });
+    binding.sink.finish();
+    await first;
+    for await (const event of stream) void event;
+  }
+});

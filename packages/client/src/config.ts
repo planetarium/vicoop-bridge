@@ -1,7 +1,7 @@
 import { ClaudeSendFileConfig } from './send-file-config.js';
 import { CallerRuntimeConfig, assertCallerRuntimeBackend } from './caller-runtime-config.js';
 import { parseCodexCallerSettings, type CodexCallerSettings } from './codex-caller-settings.js';
-import type { z } from 'zod';
+import { z } from 'zod';
 // Single source of truth for the `vicoop-client` daemon: a JSON config file
 // living under the client's canonical home directory (see resolveConfigDir).
 //
@@ -218,6 +218,7 @@ export interface VicoopCodexBackendConfig {
 export interface BackendConfigs {
   claude?: ClaudeBackendConfig;
   codex?: CodexBackendConfig;
+  'orca-bot'?: z.infer<typeof OrcaBotConfig>;
   openclaw?: OpenclawBackendConfig;
   opencode?: { cwd?: string; runtime?: BackendRuntime };
   'vicoop-codex'?: VicoopCodexBackendConfig;
@@ -286,12 +287,24 @@ function asStringArray(v: unknown): string[] | undefined {
   return out.length > 0 ? out : undefined;
 }
 
+export const OrcaBotConfig = z.object({
+  executable: z.string().trim().min(1),
+  environment: z.union([z.literal('local'), z.string().uuid()]),
+  local_files: z.boolean().optional(),
+  bot: z.string().trim().min(1).regex(/^[^-]/),
+  chat: z.string().uuid(),
+  caller: z.string().regex(/^(eth:0x[a-f0-9]{40}|apikey:[A-Za-z0-9_-]+)$/),
+  task_timeout_ms: z.number().int().positive().max(2147483647),
+}).strict().refine(c => !c.local_files || c.environment === 'local',
+  'orca-bot local_files requires environment local');
+
 // Enum surfaces validated at normalize time so a hand-edited typo doesn't
 // reach a downstream parser that does `process.exit(1)`. Anything outside
 // these sets is treated like any other malformed field — dropped, the rest
 // of the file kept usable.
 const KNOWN_BACKENDS = new Set([
   'echo',
+  'orca-bot',
   'openclaw',
   'opencode',
   'claude',
@@ -420,6 +433,9 @@ function normalizeConfig(raw: Record<string, unknown>): ClientConfig {
       const cwd = asString(opencodeRaw.cwd);
       const runtime = pickBackendRuntime(opencodeRaw.runtime);
       if (cwd || runtime) out.opencode = { ...(cwd && { cwd }), ...(runtime && { runtime }) };
+    }
+    if (backends['orca-bot'] !== undefined) {
+      out['orca-bot'] = OrcaBotConfig.parse(backends['orca-bot']);
     }
     const ocRaw = asRecord(backends.openclaw);
     if (ocRaw) {
