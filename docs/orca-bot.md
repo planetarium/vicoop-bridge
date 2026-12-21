@@ -25,7 +25,7 @@ Use an existing bot and a dedicated, open chat on the local runtime or a paired 
 }
 ```
 
-Run `vicoop-client start --backend orca-bot --config /absolute/path/orca.json`. Use one persistent client home per installation. The backend uses its bundled card and rejects custom cards. It supports text, working status, heartbeats and a final text message. Files, token streaming, extensions and approval forwarding are unavailable.
+Run `vicoop-client start --backend orca-bot --config /absolute/path/orca.json`. Use one persistent client home per installation. The backend uses its bundled card and rejects custom cards. It supports up to 12 KiB of UTF-8 text per request, working status, heartbeats and a final text message. Files, token streaming, extensions and approval forwarding are unavailable.
 
 ## Verify before use
 
@@ -35,6 +35,6 @@ Repeat on **both** local and paired test bots before rollout. Run the daemon wit
 
 The CLI receipt records admission. The bridge waits for an owned successful turn, requires the exact prompt and a final answer wrapped in that job's random marker, then checks the turn again for conversation replacement. Orca history lacks turn IDs. A shared turn, intervening user message, missing marker, clipped prompt (only 100 entries are read), unexpected output or a cleared conversation can prevent delivery. A bot that cannot follow the marker instruction is incompatible.
 
-The client records task, message, execution, request ID and a prompt digest in `orca-bot.sqlite` under its config directory. A competing task fails busy. The identical execution can resume waiting on a saved receipt after a disconnect. Never retry with a new task ID to resolve an uncertain send. Independent HTTP requests with new IDs are outside this protection.
+The client records task, message, execution, request ID and a prompt digest in `orca-bot.sqlite` under its config directory. A competing task fails busy. If an uncertain send reports a request ID, the bridge waits on that ID without sending again. The identical execution can resume waiting on a saved receipt after a disconnect. Never retry with a new task ID to resolve an uncertain send. Independent HTTP requests with new IDs are outside this protection.
 
 Cancel, shutdown and timeout stop local CLI work and suppress late answers. The CLI exposes no turn cancellation command. The bot can continue running tools. Inspect the dedicated chat on the configured host and resolve any pending approval there. If a send lost its receipt, a wait failed or a task was canceled, the chat remains reserved across restarts. Stop the daemon and inspect `SELECT task, execution, request, state FROM jobs WHERE state != 'done';` in the SQLite file. Confirm the original work has stopped before moving to a fresh dedicated chat with a new UUID. Preserve the database to prevent duplicates. Do not clear a busy chat to reuse it.

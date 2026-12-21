@@ -10,6 +10,18 @@ import { startLivenessHeartbeat } from './heartbeat.js';
 
 type Config = z.infer<typeof OrcaBotConfig>;
 
+const uncertainSend = z.object({
+  ok: z.literal(false),
+  error: z.object({
+    code: z.enum(['runtime_timeout', 'runtime_unavailable', 'operation_unknown']),
+    data: z.object({ orchestrationRequestId: z.string().uuid() }),
+  }),
+});
+
+class UnknownDelivery {
+  constructor(readonly requestId: string) {}
+}
+
 function command(config: Config, signal: AbortSignal, ...args: string[]): Promise<unknown> {
   signal.throwIfAborted();
   const env = Object.fromEntries(
@@ -26,6 +38,11 @@ function command(config: Config, signal: AbortSignal, ...args: string[]): Promis
         (error, stdout) => {
           try {
             const response = JSON.parse(stdout);
+            if (args[1] === 'send' && response.ok === false) {
+              const lost = uncertainSend.safeParse(response);
+              if (lost.success)
+                return resolve(new UnknownDelivery(lost.data.error.data.orchestrationRequestId));
+            }
             if (
               error &&
               !(args[1] === 'wait' && error.code === 2 && response.result?.status === 'timed_out')
@@ -147,6 +164,9 @@ function input(task: TaskAssign, c: Config) {
     throw new Error('Orca Bot accepts only user text');
   const text = task.message.parts.map((p) => (p.kind === 'text' ? p.text : '')).join('');
   if (!text.trim() || text.includes('\0')) throw new Error('Invalid Orca input');
+  // The CLI takes the prompt as one argv element. Leave room for the
+  // envelope and Windows quoting before reserving the chat.
+  if (Buffer.byteLength(text) > 12 * 1024) throw new Error('Orca input exceeds 12 KiB');
   return text;
 }
 
@@ -245,17 +265,29 @@ export async function createOrcaBotBackend(
         let requestId: string;
         if (job.request) requestId = job.request;
         else {
-          const sent = validate(
-            z.object({
-              status: z.literal('accepted'),
-              receipt: z.object({
-                orcaSessionId: z.literal(c.chat),
-                requestId: z.string().uuid(),
-              }),
-            }),
-            await command(c, signal, 'agent', 'send', 'orca_session_id:' + c.chat, prompt)
+          const result = await command(
+            c,
+            signal,
+            'agent',
+            'send',
+            'orca_session_id:' + c.chat,
+            prompt
           );
-          requestId = sent.receipt.requestId;
+          // An uncertain send can still name a receipt. Persist it and wait
+          // on that exact ID, without performing another mutation.
+          requestId =
+            result instanceof UnknownDelivery
+              ? result.requestId
+              : validate(
+                  z.object({
+                    status: z.literal('accepted'),
+                    receipt: z.object({
+                      orcaSessionId: z.literal(c.chat),
+                      requestId: z.string().uuid(),
+                    }),
+                  }),
+                  result
+                ).receipt.requestId;
           db.prepare("UPDATE jobs SET request=?,state='waiting' WHERE task=? AND message=?").run(
             requestId,
             taskId,

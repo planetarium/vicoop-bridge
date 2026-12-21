@@ -40,6 +40,11 @@ if(op==='send'){
  if(id!=='orca_session_id:'+chat) process.exit(3);
  fs.writeFileSync('prompt',text);
  if(mode==='lost')process.exit(1);
+ if(mode==='unknown'){
+   console.log(JSON.stringify({ok:false,error:{code:'operation_unknown',data:{orchestrationRequestId:requestId}}}));
+   process.exitCode=1;
+   return;
+ }
  reply({status:'accepted',receipt:{orcaSessionId:chat,requestId}});
 }
 if(op==='wait'){
@@ -172,3 +177,23 @@ for (const mode of ['abort', 'shutdown', 'timeout']) {
     assert.equal(log().filter((x) => x === 'send').length, 1);
   });
 }
+
+test('unknown delivery with a request ID recovers by waiting without resending', async (t) => {
+  const { run, frames, log } = await fixture(t, 'unknown');
+  await run();
+  assert.deepEqual(log(), ['chats', 'send', 'wait', 'read', 'wait']);
+  assert.equal(frames.at(-1)?.type, 'task.complete');
+});
+
+test('oversized UTF-8 input leaves the chat available', async (t) => {
+  const { run, log } = await fixture(t);
+  await assert.rejects(
+    run({
+      message: { role: 'user', messageId: 'm', parts: [{ kind: 'text', text: '한'.repeat(5000) }] },
+    }),
+    /12 KiB/
+  );
+  assert.deepEqual(log(), []);
+  await run();
+  assert.equal(log().filter((x) => x === 'send').length, 1);
+});
