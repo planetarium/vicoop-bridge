@@ -229,7 +229,9 @@ Two side effects on success:
 ## Step 6 — Auth matrix
 
 ```bash
-BODY='{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"messageId":"m","role":"user","kind":"message","parts":[{"kind":"text","text":"final test"}]}}}'
+# For a retry, reuse BODY and repeat only the curl command.
+MESSAGE_ID=$(node -p 'crypto.randomUUID()')
+BODY='{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"messageId":"'"$MESSAGE_ID"'","role":"user","kind":"message","parts":[{"kind":"text","text":"final test"}]}}}'
 
 # no bearer → 401 "Authentication required (Bearer vbc_caller_* token)"
 curl -s -o /dev/null -w "%{http_code}\n" -X POST "$BRIDGE_URL/agents/$AGENT_ID" \
@@ -344,7 +346,9 @@ should stop the loop rather than retry.
 ### Step 6' — Auth matrix (Google variant)
 
 ```bash
-BODY='{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"messageId":"m","role":"user","kind":"message","parts":[{"kind":"text","text":"google test"}]}}}'
+# For a retry, reuse BODY and repeat only the curl command.
+MESSAGE_ID=$(node -p 'crypto.randomUUID()')
+BODY='{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"messageId":"'"$MESSAGE_ID"'","role":"user","kind":"message","parts":[{"kind":"text","text":"google test"}]}}}'
 
 # no bearer → 401
 curl -s -o /dev/null -w "%{http_code}\n" -X POST "$BRIDGE_URL/agents/$AGENT_ID" \

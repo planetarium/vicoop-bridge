@@ -1,3 +1,4 @@
+import { canonicalJson as canonicalOperationJson } from './canonical-json.js';
 import { createHash } from 'node:crypto';
 import type { Context, Hono } from 'hono';
 import { HTTPException } from 'hono/http-exception';
@@ -79,12 +80,7 @@ export function policyDigest(policy: OperationDefinition) {
   return hash(canonicalOperationJson({ ...definition, operators }));
 }
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
-export const canonicalOperationJson = (value: unknown): string =>
-  JSON.stringify(value, (_key, v: unknown) =>
-    v && typeof v === 'object' && !Array.isArray(v)
-      ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
-      : v,
-  );
+export { canonicalOperationJson };
 
 // Cancel requests whose policy is absent from the legacy import.
 export async function reconcileOperationPolicies(db: SqlExecutor, policies: OperationDefinition[]) {

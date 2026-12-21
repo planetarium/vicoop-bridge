@@ -621,6 +621,25 @@ After that:
   .../v1/tasks/<task-id>:cancel`. Send `A2A-Version: 1.0`; POST bodies use
   `Content-Type: application/a2a+json` (or `application/json`).
 
+### Retrying A2A messages
+
+**Generate `message.messageId` once per logical message and reuse it on every
+retry.** If a send or stream request times out or loses its response, resend
+the original payload to the same agent as the same authenticated caller.
+Generate the UUID before entering your retry loop. The JSON-RPC `id` only
+correlates requests and responses.
+
+For initial messages without `taskId`, the bridge returns the existing task's
+current state while the task is retained and the caller still has read access.
+This applies even during execution. A streaming retry returns one snapshot
+and closes. Anonymous sends are independent, so retrying one can repeat work.
+
+Use a fresh `messageId` for each new turn, even if the text or `contextId`
+is unchanged. Reusing an initial ID with different content or a different
+context causes an error. To answer an input request or submit an
+[x402 payment](./x402-payments.md), include the existing `taskId` and use a
+new `messageId`. These follow-ups bypass initial-message deduplication.
+
 ## Step 6b — Run unattended (`--detach`)
 
 Once the foreground run is healthy, background it with `--detach`:

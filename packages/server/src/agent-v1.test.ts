@@ -363,6 +363,7 @@ test(`${direct ?? (otherMethod ? 'federated with a mismatched proof method' : fe
       }];
     }
     if (statement.includes('UPDATE infra.oauth_token_exchange_access_tokens')) return [];
+    if (statement.includes('INSERT INTO infra.a2a_initial_messages')) return [{ task_id: values[2] }];
     if (statement.includes('INSERT INTO infra.a2a_tasks')) {
       const task = structuredClone(values[3] as Record<string, unknown>);
       tasks.set(String(values[0]), task);

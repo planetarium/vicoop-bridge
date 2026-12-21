@@ -1,0 +1,68 @@
+diff --git a/dist/index.cjs b/dist/index.cjs
+index 9a4f263f9fe6492991755e1c3bf04634b78a6d7c..2ad846c2383db73733564213de1415547ca9d75f 100644
+--- a/dist/index.cjs
++++ b/dist/index.cjs
+@@ -5412,6 +5412,8 @@ var DefaultRequestHandler = class {
+       if (existing && !TERMINAL_STATES.has(existing.status.state)) {
+         return existing;
+       }
++    } else if (this.a2xServer.taskStore.resolveInitialMessage) {
++      return this.a2xServer.taskStore.resolveInitialMessage(params);
+     }
+     return this.a2xServer.taskStore.createTask({
+       contextId: params.message.contextId,
+@@ -5421,6 +5423,9 @@ var DefaultRequestHandler = class {
+   // ─── Private: Method Handlers ───
+   async _handleSendMessage(params, context) {
+     const task = await this._resolveTaskForMessage(params);
++    if (task.replayedTask) {
++      return this.responseMapper.mapTask(sliceHistory(task.replayedTask, params.configuration?.historyLength));
++    }
+     await this._registerInlinePushConfig(task.id, params.configuration);
+     const workingTask = await this._persistTaskState(task.id, {
+       status: { state: "working" /* WORKING */, timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+@@ -5591,6 +5596,10 @@ var DefaultRequestHandler = class {
+       );
+     }
+     const task = await this._resolveTaskForMessage(params);
++    if (task.replayedTask) {
++      yield this.responseMapper.mapTask(sliceHistory(task.replayedTask, params.configuration?.historyLength));
++      return;
++    }
+     await this._registerInlinePushConfig(task.id, params.configuration);
+     const bus = this.a2xServer.taskEventBus;
+     const completion = new AbortController();
+diff --git a/dist/index.js b/dist/index.js
+index 0f526ef8d7e2c6eb72f56f2290b3cd149d32f75b..fc57258f43390c1c02a50ad1ce39ce33e7544694 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -5269,6 +5269,8 @@ var DefaultRequestHandler = class {
+       if (existing && !TERMINAL_STATES.has(existing.status.state)) {
+         return existing;
+       }
++    } else if (this.a2xServer.taskStore.resolveInitialMessage) {
++      return this.a2xServer.taskStore.resolveInitialMessage(params);
+     }
+     return this.a2xServer.taskStore.createTask({
+       contextId: params.message.contextId,
+@@ -5278,6 +5280,9 @@ var DefaultRequestHandler = class {
+   // ─── Private: Method Handlers ───
+   async _handleSendMessage(params, context) {
+     const task = await this._resolveTaskForMessage(params);
++    if (task.replayedTask) {
++      return this.responseMapper.mapTask(sliceHistory(task.replayedTask, params.configuration?.historyLength));
++    }
+     await this._registerInlinePushConfig(task.id, params.configuration);
+     const workingTask = await this._persistTaskState(task.id, {
+       status: { state: "working" /* WORKING */, timestamp: (/* @__PURE__ */ new Date()).toISOString() }
+@@ -5448,6 +5453,10 @@ var DefaultRequestHandler = class {
+       );
+     }
+     const task = await this._resolveTaskForMessage(params);
++    if (task.replayedTask) {
++      yield this.responseMapper.mapTask(sliceHistory(task.replayedTask, params.configuration?.historyLength));
++      return;
++    }
+     await this._registerInlinePushConfig(task.id, params.configuration);
+     const bus = this.a2xServer.taskEventBus;
+     const completion = new AbortController();
