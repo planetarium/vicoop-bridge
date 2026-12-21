@@ -9,7 +9,7 @@ that bridges inbound A2A traffic at the v0.3 base URL
 setup is optional once the foreground run works.
 
 Custom backends are described in `docs/design.md` §5. The released client
-currently registers `echo`, `openclaw`, `opencode`, `claude`, `codex`, and `vicoop-codex`.
+currently registers `echo`, `orca-bot`, `openclaw`, `opencode`, `claude`, `codex`, and `vicoop-codex`.
 
 This doc covers the **post-release install path** (the `install.sh`
 one-liner fetching a published `@vicoop-bridge/client@*` bundle). Contrast with:
@@ -500,6 +500,7 @@ ever holding a wallet or seed phrase. Owner is recorded as
 Pick the local backend this client should drive (selected by
 `--backend <name>` or `"backend": "<name>"` in `config.json`):
 
+- [`orca-bot`](orca-bot.md) — experimental single-caller Orca Bot chat (requires an upgraded gateway)
 - `openclaw` — OpenClaw gateway (default `ws://127.0.0.1:18789`)
 - `claude` — local Claude Code CLI
 - `opencode` — local OpenCode CLI

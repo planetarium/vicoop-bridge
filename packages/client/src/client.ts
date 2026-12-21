@@ -409,7 +409,7 @@ export class Client {
             token: this.opts.token,
             protocolCapabilities: [
               ...(this.opts.outboundSigning ? [OUTBOUND_CAPABILITY] : []),
-              MANAGED_FILES_CAPABILITY,
+              ...(this.opts.backendKind === 'orca-bot' ? [] : [MANAGED_FILES_CAPABILITY]),
               CALLER_CONTEXT_V2_CAPABILITY,
               CALLER_CONTEXT_V1_CAPABILITY,
               TASK_REPLAY_CAPABILITY,

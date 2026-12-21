@@ -22,6 +22,7 @@ import { string } from '@optique/core/valueparser';
 import { run } from '@optique/run';
 import { Client } from './client.js';
 import { echoBackend } from './backends/echo.js';
+import { createOrcaBotBackend } from './backends/orca-bot.js';
 import { createOpenCodeBackend } from './backends/opencode.js';
 import { createOpenclawBackend } from './backends/openclaw.js';
 import { createClaudeBackend } from './backends/claude.js';
@@ -384,6 +385,8 @@ async function pickBackend(name: string, args: Args): Promise<PickedBackend> {
   switch (name) {
     case 'echo':
       return { backend: echoBackend };
+    case 'orca-bot':
+      return { backend: await createOrcaBotBackend(backends['orca-bot']) };
     case 'opencode':
       return { backend: createOpenCodeBackend({ cwd: args.cwd }) };
     case 'openclaw': {
@@ -481,7 +484,7 @@ async function pickBackend(name: string, args: Args): Promise<PickedBackend> {
       };
     default:
       throw new Error(
-        `unknown backend: ${name} (supported: echo, openclaw, opencode, claude, codex, vicoop-codex)`,
+        `unknown backend: ${name} (supported: echo, orca-bot, openclaw, opencode, claude, codex, vicoop-codex)`,
       );
   }
 }
