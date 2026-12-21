@@ -285,7 +285,8 @@ export async function createOrcaBotBackend(
             throw new Error('Unable to prepare Orca files');
           }
         }
-        const prompt = `For this request put the exact marker ${marker} alone on both the first and last lines of your final answer. Do not include it elsewhere.\n\n${instructions}${text}`;
+        // agent read trims message text. File-only tasks otherwise end with the separator.
+        const prompt = `For this request put the exact marker ${marker} alone on both the first and last lines of your final answer. Do not include it elsewhere.\n\n${instructions}${text}`.trimEnd();
         let requestId: string;
         if (job.request) requestId = job.request;
         else {

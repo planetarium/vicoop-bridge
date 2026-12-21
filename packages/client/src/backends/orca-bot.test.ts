@@ -75,7 +75,7 @@ if(op==='read'){
  if(mode==='race')fs.writeFileSync('mode','clear');
  const prompt=fs.readFileSync('prompt','utf8');
  const marker=prompt.match(/\\[bridge-[^\\]]+\\]/)[0];
- const entries=[{kind:'message',role:'user',text:prompt}];
+ const entries=[{kind:'message',role:'user',text:prompt.trim()}];
  if(mode==='intervene')entries.push({kind:'message',role:'user',text:'other'});
  entries.push({kind:'message',role:'assistant',text:mode==='other'?'unrelated':marker+'\\nanswer\\n'+marker});
  reply({orcaSessionId:chat,kind:'chat',state:'done',entries});
@@ -351,4 +351,17 @@ test('managed file requests use the authenticated index and never forward privat
   );
   assert.deepEqual(seen, [1]);
   assert.deepEqual(log(), ['chats']);
+});
+
+test('trimmed Orca history correlates file-only turns and trailing newlines', async (t) => {
+  const { run, frames } = await fixture(t, 'normal', 10000, true);
+  await run({
+    message: { role: 'user', messageId: 'm', parts: [{ kind: 'file', file: { bytes: 'YQ==' } }] },
+  });
+  await run({
+    taskId: 'follow-up',
+    executionId: 'second',
+    message: { role: 'user', messageId: 'second', parts: [{ kind: 'text', text: 'follow-up\n' }] },
+  });
+  assert.equal(frames.filter((f) => f.type === 'task.complete').length, 2);
 });
