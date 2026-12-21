@@ -163,7 +163,9 @@ pkill -f 'tsx.*cli.ts.*echo-agent'
 # ...rerun the client command from "Bring up an echo client" step 2...
 
 # 3. Auth matrix
-BODY='{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"messageId":"m1","role":"user","kind":"message","parts":[{"kind":"text","text":"hello"}]}}}'
+# For a retry, reuse BODY and repeat only the curl command.
+MESSAGE_ID=$(node -p 'crypto.randomUUID()')
+BODY='{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"messageId":"'"$MESSAGE_ID"'","role":"user","kind":"message","parts":[{"kind":"text","text":"hello"}]}}}'
 
 # no bearer → 401
 curl -s -o /dev/null -w "%{http_code}\n" -X POST http://localhost:8787/agents/echo-agent \
@@ -226,10 +228,13 @@ $CLI agent callers add echo-agent "google:sub:<YOUR_SUB>"
 
 # 6. Call the agent with the issued Bearer
 TOKEN="vbc_caller_..."   # from step 3
+# For a retry, reuse BODY and repeat only the curl command.
+MESSAGE_ID=$(node -p 'crypto.randomUUID()')
+BODY='{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"messageId":"'"$MESSAGE_ID"'","role":"user","kind":"message","parts":[{"kind":"text","text":"hi"}]}}}'
 curl -s -X POST http://localhost:8787/agents/echo-agent \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"messageId":"m","role":"user","kind":"message","parts":[{"kind":"text","text":"hi"}]}}}'
+  -d "$BODY"
 ```
 
 > Working from a published client bundle instead of source? Swap `$CLI`
@@ -323,10 +328,13 @@ VICOOP_BRIDGE=http://localhost:8787 VICOOP_OWNER_TOKEN="$OWNER_TOKEN" \
   'eth:0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266'
 
 # Call the agent with the caller-audience opaque token from step 3.
+# For a retry, reuse BODY and repeat only the curl command.
+MESSAGE_ID=$(node -p 'crypto.randomUUID()')
+BODY='{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"messageId":"'"$MESSAGE_ID"'","role":"user","kind":"message","parts":[{"kind":"text","text":"siwe test"}]}}}'
 curl -s -X POST http://localhost:8787/agents/echo-agent \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"message/send","params":{"message":{"messageId":"m","role":"user","kind":"message","parts":[{"kind":"text","text":"siwe test"}]}}}'
+  -d "$BODY"
 ```
 
 Verified scenarios:
