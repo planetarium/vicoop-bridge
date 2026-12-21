@@ -1,5 +1,11 @@
 # @vicoop-bridge/client
 
+## 0.59.0
+
+### Minor Changes
+
+- 8e7677c: Add an experimental Orca Bot backend for a single trusted caller and a dedicated local or paired chat. Same-host operators can enable file input and output with `local_files`. Requires a gateway with single-caller attestation.
+
 ## 0.58.0
 
 ### Minor Changes
