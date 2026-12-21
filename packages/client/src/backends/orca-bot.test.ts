@@ -1,22 +1,24 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { UpFrame } from '@vicoop-bridge/protocol';
 import type { TaskAssign } from '../backend.js';
-import { readConfig } from '../config.js';
+import { managedDelivery } from '../managed-files.js';
+import { OrcaBotConfig, readConfig } from '../config.js';
 import { createOrcaBotBackend } from './orca-bot.js';
 
-async function fixture(t: TestContext, mode = 'normal', timeout = 10000) {
+async function fixture(t: TestContext, mode = 'normal', timeout = 10000, localFiles = false) {
   const dir = mkdtempSync(join(tmpdir(), 'orca-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const executable = join(dir, 'fake');
   const config = {
     executable,
-    environment: randomUUID(),
+    environment: localFiles ? 'local' : randomUUID(),
+    local_files: localFiles,
     bot: 'Test',
     chat: randomUUID(),
     caller: 'apikey:alice',
@@ -39,6 +41,23 @@ if(op==='chats') reply({bot:mode==='missing'?'Other':text,chats:[{id:mode==='wro
 if(op==='send'){
  if(id!=='orca_session_id:'+chat) process.exit(3);
  fs.writeFileSync('prompt',text);
+ const dir=text.match(/Task directory: ([^\\n]+)/)?.[1];
+ if(dir) {
+   const output=dir+'/return-file.bin';
+   if(mode==='symlink') fs.symlinkSync(__filename,output);
+   else if(mode==='hardlink') fs.linkSync(__filename,output);
+   else if(mode==='oversize') fs.writeFileSync(output,Buffer.alloc(5*1024*1024+1));
+   else if(mode==='many') for(let i=0;i<5;i++)fs.writeFileSync(output+i,'x');
+   else if(mode==='replace') {
+     fs.renameSync(dir,dir+'-old');
+     fs.mkdirSync(dir);
+     fs.writeFileSync(output,'wrong');
+   } else {
+     const data=fs.existsSync(dir+'/input-1.bin')?fs.readFileSync(dir+'/input-1.bin'):Buffer.from('created');
+     fs.writeFileSync(output,data.reverse());
+     fs.writeFileSync(dir+'/internal.txt','not for delivery');
+   }
+ }
  if(mode==='lost')process.exit(1);
  if(mode==='unknown'){
    console.log(JSON.stringify({ok:false,error:{code:'operation_unknown',data:{orchestrationRequestId:requestId}}}));
@@ -86,7 +105,7 @@ if(op==='read'){
     target.handle({ ...task, ...patch }, (f) => frames.push(f), signal);
   const log = () =>
     existsSync(join(dir, 'log')) ? readFileSync(join(dir, 'log'), 'utf8').trim().split('\n') : [];
-  return { run, frames, controller, log, setMode, backend, open };
+  return { run, frames, controller, log, setMode, backend, open, dir, config };
 }
 
 test('only configured principal on a private registration can send text', async (t) => {
@@ -196,4 +215,140 @@ test('oversized UTF-8 input leaves the chat available', async (t) => {
   assert.deepEqual(log(), []);
   await run();
   assert.equal(log().filter((x) => x === 'send').length, 1);
+});
+
+function withFile(data = Buffer.from([0, 1, 0xff])): Partial<TaskAssign> {
+  return {
+    message: {
+      role: 'user',
+      messageId: 'm',
+      parts: [
+        { kind: 'text', text: 'reverse this' },
+        { kind: 'file', file: { name: '../../secret.bin', bytes: data.toString('base64') } },
+      ],
+    },
+  };
+}
+
+test('local files are opt-in and rejected on paired environments', async (t) => {
+  const { run, config, log, backend } = await fixture(t);
+  assert.equal(backend.managedFiles, false);
+  assert.equal(OrcaBotConfig.safeParse({ ...config, local_files: true }).success, false);
+  await assert.rejects(run(withFile()));
+  assert.deepEqual(log(), []);
+});
+
+test('local binary files round trip with generated input names and explicit outputs only', async (t) => {
+  const { run, dir, frames, backend } = await fixture(t, 'normal', 10000, true);
+  assert.equal(backend.managedFiles, true);
+  await run(withFile());
+  const prompt = readFileSync(join(dir, 'prompt'), 'utf8');
+  assert.doesNotMatch(prompt, /secret/);
+  assert.match(prompt, /input-1.bin/);
+  const artifacts = frames.filter((f) => f.type === 'task.artifact');
+  assert.equal(artifacts.length, 1);
+  assert.deepEqual(artifacts[0].artifact.parts, [
+    {
+      kind: 'file',
+      file: {
+        name: 'file.bin',
+        mimeType: 'application/octet-stream',
+        bytes: Buffer.from([0xff, 1, 0]).toString('base64'),
+      },
+    },
+  ]);
+  assert.equal(frames.at(-1)?.type, 'task.complete');
+  assert.ok(!readdirSync(dir).some((s) => s.startsWith('orca-files-')));
+});
+
+test('reject unsupported and oversized files before invoking the CLI', async (t) => {
+  const { run, log } = await fixture(t, 'normal', 10000, true);
+  for (const file of [
+    { uri: 'file:///etc/hosts' },
+    { uri: 'https://example.com' },
+    { bytes: '***' },
+    { bytes: 'YQ==', uri: 'https://example.com' },
+  ])
+    await assert.rejects(
+      run({ message: { role: 'user', messageId: 'm', parts: [{ kind: 'file', file }] } })
+    );
+  await assert.rejects(run(withFile(Buffer.alloc(5 * 1024 * 1024 + 1))));
+  await assert.rejects(run({ ...withFile(), caller: undefined }));
+  await assert.rejects(run({ ...withFile(), managedInputIndices: [1] }));
+  assert.deepEqual(log(), []);
+});
+
+for (const mode of ['symlink', 'hardlink', 'many', 'oversize', 'replace']) {
+  test('refuse invalid local output: ' + mode, async (t) => {
+    const { run, frames } = await fixture(t, mode, 10000, true);
+    await assert.rejects(run(), /output file validation/);
+    assert.ok(frames.every((frame) => frame.type === 'task.status'));
+  });
+}
+
+test('resume a local file turn only with matching bytes, without restaging or resending', async (t) => {
+  const { run, frames, backend, dir, setMode, open, log } = await fixture(
+    t,
+    'disconnect',
+    10000,
+    true
+  );
+  await assert.rejects(run(withFile()));
+  backend.stop?.();
+  const next = await open();
+  t.after(() => next.stop?.());
+  setMode('normal');
+  await assert.rejects(run(withFile(Buffer.from('different')), next));
+  await run(withFile(), next);
+  assert.equal(log().filter((x) => x === 'send').length, 1);
+  assert.equal(frames.filter((f) => f.type === 'task.artifact').length, 1);
+  assert.ok(!readdirSync(dir).some((s) => s.startsWith('orca-files-')));
+});
+
+test('stop during local wait cleans files and suppresses output', async (t) => {
+  const { run, frames, backend, dir, log } = await fixture(t, 'late', 10000, true);
+  const pending = run(withFile());
+  for (let i = 0; i < 300 && !log().includes('wait'); i++) await delay(10);
+  assert.ok(log().includes('wait'));
+  backend.stop?.();
+  await backend.closed;
+  await pending;
+  assert.ok(
+    frames.every(
+      (f) =>
+        f.type === 'task.status' || (f.type === 'task.complete' && f.status.state === 'canceled')
+    )
+  );
+  assert.ok(!readdirSync(dir).some((s) => s.startsWith('orca-files-')));
+});
+
+test('managed file requests use the authenticated index and never forward private URLs', async (t) => {
+  const { run, log } = await fixture(t, 'normal', 10000, true);
+  const seen: number[] = [];
+  await managedDelivery.run(
+    {
+      readInput: async (index) => {
+        seen.push(index);
+        return 'file:///private/reservation';
+      },
+    },
+    async () => {
+      await assert.rejects(
+        run({
+          managedInputIndices: [1],
+          message: {
+            messageId: 'm',
+            role: 'user',
+            parts: [
+              { kind: 'text', text: 'test' },
+              { kind: 'file', file: { uri: 'https://example.invalid/one-time-secret' } },
+            ],
+          },
+        }),
+        { message: 'Could not read managed Orca input' }
+      );
+    }
+  );
+  assert.deepEqual(seen, [1]);
+  assert.deepEqual(log(), ['chats']);
 });

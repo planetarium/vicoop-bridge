@@ -6,6 +6,7 @@ import { z } from 'zod';
 import type { Backend, TaskAssign } from '../backend.js';
 import { openCallerDatabase } from '../caller-runtime-sqlite.js';
 import { OrcaBotConfig, resolveConfigDir } from '../config.js';
+import { orcaInputs, orcaWorkspace, validateOrcaParts } from './orca-files.js';
 import { startLivenessHeartbeat } from './heartbeat.js';
 
 type Config = z.infer<typeof OrcaBotConfig>;
@@ -155,15 +156,10 @@ function input(task: TaskAssign, c: Config) {
     !task.executionId
   )
     throw new Error('Orca Bot requires a single authorized direct caller and task replay');
-  if (
-    task.message.role !== 'user' ||
-    task.requestedExtensions?.length ||
-    task.message.extensions?.length ||
-    task.message.parts.some((part) => part.kind !== 'text')
-  )
-    throw new Error('Orca Bot accepts only user text');
+  if (task.message.role !== 'user') throw new Error('Orca Bot requires a user message');
+  const files = validateOrcaParts(task, c.local_files === true);
   const text = task.message.parts.map((p) => (p.kind === 'text' ? p.text : '')).join('');
-  if (!text.trim() || text.includes('\0')) throw new Error('Invalid Orca input');
+  if ((!files && !text.trim()) || text.includes('\0')) throw new Error('Invalid Orca input');
   // The CLI takes the prompt as one argv element. Leave room for the
   // envelope and Windows quoting before reserving the chat.
   if (Buffer.byteLength(text) > 12 * 1024) throw new Error('Orca input exceeds 12 KiB');
@@ -174,7 +170,7 @@ export async function createOrcaBotBackend(
   settings: Config | undefined,
   directory = resolveConfigDir(),
   intervalMs?: number
-): Promise<Backend> {
+): Promise<Backend & { closed: Promise<void> }> {
   const c = OrcaBotConfig.parse(settings);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const db = await openCallerDatabase(join(directory, 'orca-bot.sqlite'));
@@ -184,17 +180,28 @@ export async function createOrcaBotBackend(
       digest TEXT, marker TEXT, request TEXT, state TEXT,
       PRIMARY KEY(task, message), UNIQUE(task, execution)
     );
+    CREATE TABLE IF NOT EXISTS orca_files (marker TEXT PRIMARY KEY, identity TEXT NOT NULL);
     CREATE UNIQUE INDEX IF NOT EXISTS busy_chat ON jobs(chat) WHERE state != 'done';
   `);
   const binding = JSON.stringify([c.environment, c.bot, c.chat, c.caller]);
   const shutdown = new AbortController();
   let running = false;
+  let finish!: () => void;
+  const closed = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  function close() {
+    db.close();
+    finish();
+  }
   return {
     name: 'orca-bot',
+    closed,
+    managedFiles: c.local_files === true,
     stop() {
       if (shutdown.signal.aborted) return;
       shutdown.abort();
-      if (!running) db.close();
+      if (!running) close();
     },
     async handle(task, emit, cancel) {
       const text = input(task, c);
@@ -207,7 +214,8 @@ export async function createOrcaBotBackend(
         message: { messageId },
       } = task;
       const execution = task.executionId!;
-      const digest = createHash('sha256').update(text).digest('hex');
+      let workspace: ReturnType<typeof orcaWorkspace> | undefined;
+      let retainFiles = false;
       running = true;
       let activity = Date.now();
       const heartbeat = startLivenessHeartbeat({
@@ -229,6 +237,10 @@ export async function createOrcaBotBackend(
           status: { state: 'working', timestamp: new Date().toISOString() },
         });
         await verifyChat(c, signal);
+        signal.throwIfAborted();
+        const { inputs, digest } = c.local_files
+          ? await orcaInputs(task, text, signal)
+          : { inputs: [], digest: createHash('sha256').update(text).digest('hex') };
         signal.throwIfAborted();
         // Persist intent before spawning send. A crash in the admission window
         // leaves the chat quarantined, even across processes and restarts.
@@ -261,7 +273,19 @@ export async function createOrcaBotBackend(
             | undefined);
         if (!job) throw new Error('Orca chat busy or duplicate submission');
         const { marker } = job;
-        const prompt = `For this request put the exact marker ${marker} alone on both the first and last lines of your final answer. Do not include it elsewhere.\n\n${text}`;
+        let instructions = '';
+        if (c.local_files) {
+          try {
+            workspace = orcaWorkspace(db, directory, marker, inputs, !!job.request);
+            instructions = workspace.stage();
+          } catch {
+            // No mutation was attempted for a fresh job. A waiting job must stay reserved.
+            if (inserted)
+              db.prepare("DELETE FROM jobs WHERE marker=? AND state='sending'").run(marker);
+            throw new Error('Unable to prepare Orca files');
+          }
+        }
+        const prompt = `For this request put the exact marker ${marker} alone on both the first and last lines of your final answer. Do not include it elsewhere.\n\n${instructions}${text}`;
         let requestId: string;
         if (job.request) requestId = job.request;
         else {
@@ -294,7 +318,20 @@ export async function createOrcaBotBackend(
             messageId
           );
         }
+        retainFiles = true;
         const reply = await answer(c, signal, requestId, prompt, marker);
+        signal.throwIfAborted();
+        retainFiles = false;
+        let files;
+        try {
+          files = await workspace?.collect(signal);
+        } catch {
+          if (!signal.aborted)
+            db.prepare("UPDATE jobs SET state='done' WHERE marker=? AND state='waiting'").run(
+              marker
+            );
+          throw new Error('Orca output file validation failed');
+        }
         signal.throwIfAborted();
         if (
           !db
@@ -304,6 +341,14 @@ export async function createOrcaBotBackend(
             .get(taskId, messageId)
         )
           throw new Error('Orca receipt already settled');
+        for (const part of files ?? []) {
+          emit({
+            type: 'task.artifact',
+            taskId,
+            artifact: { artifactId: randomUUID(), name: 'orca-file', parts: [part] },
+            lastChunk: true,
+          });
+        }
         emit({
           type: 'task.complete',
           taskId,
@@ -330,8 +375,15 @@ export async function createOrcaBotBackend(
         });
       } finally {
         heartbeat.stop();
+        if (workspace && (!retainFiles || signal.aborted)) {
+          try {
+            workspace.cleanup();
+          } catch {
+            console.warn('Orca task directory cleanup failed. Inspect the client home.');
+          }
+        }
         running = false;
-        if (shutdown.signal.aborted) db.close();
+        if (shutdown.signal.aborted) close();
       }
     },
   };

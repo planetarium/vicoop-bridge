@@ -25,11 +25,21 @@ Use an existing bot and a dedicated, open chat on the local runtime or a paired 
 }
 ```
 
-Run `vicoop-client start --backend orca-bot --config /absolute/path/orca.json`. Use one persistent client home per installation. The backend uses its bundled card and rejects custom cards. It supports up to 12 KiB of UTF-8 text per request, working status, heartbeats and a final text message. Files, token streaming, extensions and approval forwarding are unavailable.
+Run `vicoop-client start --backend orca-bot --config /absolute/path/orca.json`. Use one persistent client home per installation. The backend uses its bundled card and rejects custom cards. It supports up to 12 KiB of UTF-8 text per request, working status, heartbeats and a final text message. Token streaming and approval forwarding are unavailable.
+
+## Same-host files
+
+Set `"local_files": true` inside `backends.orca-bot` and restart the daemon. This is off by default. It requires `"environment": "local"` and a bot that can read and write the daemon's task directory. The client and bot must see the same filesystem paths. A Linux server running both processes can use local mode. A paired environment rejects this setting.
+
+- Send up to four nonempty files totaling 5 MiB per request. Use A2A file parts with standard padded Base64 bytes, or bridge-managed references when the gateway advertises them. Arbitrary URLs and caller-supplied paths are never fetched. Managed downloads require a public HTTPS storage endpoint without redirects.
+- The client creates a private directory for each execution and stages the inputs in order as `input-1.ext`, `input-2.ext` and so on. It uses a short alphanumeric extension or defaults to `.bin`. Refer to files by order in your instructions. The bot sees the generated paths through the prompt and uses its own tools to access them.
+- Ask for a file by name, for example “Reverse the attached bytes and return result.bin”. The bot is instructed to write `return-result.bin` directly in the task directory. After verifying the reply, the client emits each `return-` file as a separate A2A artifact with the prefix removed. Other files and paths in the reply are ignored. Only regular nonempty files are supported. Links, subdirectories with the prefix and invalid names fail the task. The same four-file and 5 MiB aggregate limits apply to outputs. Use names starting with a letter, digit, underscore or hyphen, with spaces and dots also allowed after the first character (120 characters and 200 UTF-8 bytes maximum).
+- This controls which files the bridge collects. It cannot restrict what the bot can read or copy using its own permissions. Treat returned files as untrusted. If the bot only describes a file without saving it with the prefix, the caller receives text only.
+- The client removes the task directory after successful delivery preparation, cancellation or timeout. A disconnect with a pending receipt can leave it for recovery. A crash, directory replacement or failed cleanup can leave files under `orca-files-<uuid>` in the client home. Inspect them only after the bot has stopped. Keep the directory intact to resume the original execution.
 
 ## Verify before use
 
-Repeat on **both** local and paired test bots before rollout. Run the daemon without an interactive terminal. From the authorized identity use the [remote test flow](remote-testing.md) to send “Remember the word aubergine and reply OK”, then “Which word did I ask you to remember?” in a fresh task. Check for one submission per task, the answer “aubergine” and no marker in either A2A response. Verify a second identity cannot submit. Real bot round trips remain unverified pending dedicated test bots.
+Repeat on **both** local and paired test bots before rollout. Run the daemon without an interactive terminal. From the authorized identity use the [remote test flow](remote-testing.md) to send “Remember the word aubergine and reply OK”, then “Which word did I ask you to remember?” in a fresh task. Check for one submission per task, the answer “aubergine” and no marker in either A2A response. Verify a second identity cannot submit. For local file mode, also send a small binary fixture and check that the returned artifact has the expected bytes.
 
 ## Delivery and recovery
 

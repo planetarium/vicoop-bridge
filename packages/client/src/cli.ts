@@ -22,6 +22,7 @@ import { string } from '@optique/core/valueparser';
 import { run } from '@optique/run';
 import { Client } from './client.js';
 import { echoBackend } from './backends/echo.js';
+import { orcaFileCard } from './backends/orca-files.js';
 import { createOrcaBotBackend } from './backends/orca-bot.js';
 import { createOpenCodeBackend } from './backends/opencode.js';
 import { createOpenclawBackend } from './backends/openclaw.js';
@@ -385,8 +386,10 @@ async function pickBackend(name: string, args: Args): Promise<PickedBackend> {
   switch (name) {
     case 'echo':
       return { backend: echoBackend };
-    case 'orca-bot':
-      return { backend: await createOrcaBotBackend(backends['orca-bot']) };
+    case 'orca-bot': {
+      const backend = await createOrcaBotBackend(backends['orca-bot']);
+      return { backend, shutdown: () => backend.closed };
+    }
     case 'opencode':
       return { backend: createOpenCodeBackend({ cwd: args.cwd }) };
     case 'openclaw': {
@@ -581,7 +584,8 @@ async function runDaemon(parsed: Extract<CliArgs, { action: 'daemon' }>): Promis
       fileDelivery: Boolean(cardRuntime?.fileDelivery),
       operations: cardRuntime?.operations,
       imageUrls: Boolean(cardRuntime?.imageUrlOrigins?.length),
-    }) : parsedCard;
+    }) : parsedCard && args.backend === 'orca-bot' && args.backends?.['orca-bot']?.local_files
+      ? orcaFileCard(parsedCard) : parsedCard;
 
   // Emit the resolved backend at startup so operators can verify which
   // backend the precedence chain picked (flag vs. config vs. default
@@ -618,7 +622,8 @@ async function runDaemon(parsed: Extract<CliArgs, { action: 'daemon' }>): Promis
     trustedIdentityIssuers: args.trustedIdentityIssuers,
     maxPendingBytes: callerRuntime?.fileDelivery
       ? callerFilePendingBytes(callerRuntime.fileDelivery, (callerRuntime.concurrency ? (callerRuntime.concurrency.global ?? 8) : callerRuntime.maxScopes))
-      : sendFilePendingBytes(args.claudeSendFile),
+      : args.backend === 'orca-bot' && backend.managedFiles
+        ? 12 * 1024 * 1024 : sendFilePendingBytes(args.claudeSendFile),
     logLevel: logger.level,
     // Daemon entrypoint: a fatal terminal close (currently 4014 "client
     // deleted") should drop the process with a non-zero exit so

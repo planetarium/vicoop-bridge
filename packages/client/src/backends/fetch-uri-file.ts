@@ -36,6 +36,8 @@ export class FetchUriError extends Error {
 
 export interface FetchUriPolicy {
   enabled?: boolean;
+  // Opaque managed attachments are staged as files, never decoded as images.
+  opaqueFile?: boolean;
   // An empty list denies all origins. Check before DNS on every hop.
   allowedOrigins?: readonly string[];
   timeoutMs?: number;
@@ -416,7 +418,7 @@ export async function fetchUriToBytes(
 
       const observedMime = normalizeMime(res.headers.get('content-type'));
       const declared = normalizeMime(declaredMimeType ?? null);
-      if (!observedMime || !isSupportedInputFileMime(observedMime)) {
+      if (!observedMime || (!policy?.opaqueFile && !isSupportedInputFileMime(observedMime))) {
         await cancelResponseBody(res);
         throw new FetchUriError('fetch_mime_mismatch', `file.uri Content-Type is not supported (${observedMime || 'unknown'})`);
       }

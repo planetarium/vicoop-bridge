@@ -290,11 +290,13 @@ function asStringArray(v: unknown): string[] | undefined {
 export const OrcaBotConfig = z.object({
   executable: z.string().trim().min(1),
   environment: z.union([z.literal('local'), z.string().uuid()]),
+  local_files: z.boolean().optional(),
   bot: z.string().trim().min(1).regex(/^[^-]/),
   chat: z.string().uuid(),
   caller: z.string().regex(/^(eth:0x[a-f0-9]{40}|apikey:[A-Za-z0-9_-]+)$/),
   task_timeout_ms: z.number().int().positive().max(2147483647),
-}).strict();
+}).strict().refine(c => !c.local_files || c.environment === 'local',
+  'orca-bot local_files requires environment local');
 
 // Enum surfaces validated at normalize time so a hand-edited typo doesn't
 // reach a downstream parser that does `process.exit(1)`. Anything outside
