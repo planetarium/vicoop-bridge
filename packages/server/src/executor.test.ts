@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createDb } from './db.js';
 import { PostgresTaskStore } from './postgres-task-store.js';
@@ -1939,4 +1939,101 @@ test('Orca Bot assignments attest only a sole matching direct grant', async () =
     await first;
     for await (const event of stream) void event;
   }
+});
+
+for (const runtime of [
+  { workspaceReset: true, workspaceRestored: false, conversationReset: true },
+  { archiveRestored: true, workspaceRestored: true, conversationReset: true },
+  { archiveRestored: true, workspaceRestored: true, conversationReset: false },
+  { archiveRestored: true, workspaceRestored: true, conversationPending: true },
+  { archiveRestored: true, workspaceRestored: false, conversationReset: false },
+  { workspaceReset: true, workspaceRestored: false, conversationReset: false },
+  { workspaceReset: true, workspaceRestored: false, conversationPending: true },
+  { workspaceReset: true, archiveRestored: true, workspaceRestored: true, conversationReset: true },
+]) test(`blocking send retains workspace notice ${Object.keys(runtime)[0]} and confirms successful storage`, async () => {
+  for (const fails of [false, true]) {
+    const { ws, sent } = makeWsCapture();
+    const registry = new Registry();
+    registry.registerAgent({ agentId: 'agent', clientId: 'client', ownerPrincipal: 'owner',
+      protocolCapabilities: ['caller-runtime-v1', EXECUTION_SCOPE_V1_CAPABILITY, CALLER_CONTEXT_V2_CAPABILITY, TASK_REPLAY_CAPABILITY],
+      agentCard: makeAgentCard(), allowedCallers: [], ws, connectedAt: 0 });
+    const store = noopTaskStore();
+    let committed = false;
+    Object.assign(store, { updateTask: async (_id: string, _update: unknown, options?: { requireCommit?: boolean }) => {
+      if (options?.requireCommit) {
+        assert.equal(sent.some(frame => parseDownFrame(frame).type === 'task.ack'), false);
+        if (fails) throw new Error('lost task store');
+        committed = true;
+      }
+    } });
+    const executor = new WSForwardingExecutor('agent', registry, store);
+    const task = { id: 'runtime-reset', contextId: 'context', status: { state: TaskState.SUBMITTED } } as Task;
+    const result = executor.execute(task, { role: 'user', messageId: 'm', parts: [{ text: 'hello' }],
+      metadata: { _principalId: 'apikey:alice' } });
+    const binding = registry.getBinding(task.id)!;
+    const id = randomUUID();
+    binding.nextClientSeq = 3;
+    binding.sink.pushStatus({ taskId: task.id, contextId: 'context', status: { state: TaskState.WORKING },
+      final: false, metadata: { 'vicoop.runtime': runtime } }, { id, seq: 0 });
+    binding.sink.pushStatus({ taskId: task.id, contextId: 'context', status: { state: TaskState.COMPLETED }, final: true });
+    binding.sink.finish();
+    assert.deepEqual((await result).metadata?.['vicoop.runtime'], runtime);
+    const receipt = sent.map(frame => parseDownFrame(frame)).find(frame => frame.type === 'task.ack');
+    assert.equal(!!receipt, committed);
+    assert.equal(committed, !fails);
+    if (receipt) {
+      assert.match(receipt.storedOutput!.scope, /^[a-f0-9]{64}$/);
+      assert.equal(receipt.storedOutput!.id, id);
+    }
+  }
+});
+
+test('stored file receipts survive later task failure; a continued task clears a previous workspace reset', async () => {
+  const { ws, sent } = makeWsCapture();
+  const registry = new Registry();
+  registry.registerAgent({ agentId: 'agent', clientId: 'client', ownerPrincipal: 'owner',
+    protocolCapabilities: ['caller-runtime-v1', EXECUTION_SCOPE_V1_CAPABILITY, CALLER_CONTEXT_V2_CAPABILITY, TASK_REPLAY_CAPABILITY],
+    agentCard: makeAgentCard(), allowedCallers: [], ws, connectedAt: 0 });
+  const store = captureTaskStore();
+  const executor = new WSForwardingExecutor('agent', registry, store);
+  const task = { id: 'continued', contextId: 'ctx', status: { state: TaskState.INPUT_REQUIRED },
+    metadata: { 'vicoop.runtime': { workspaceReset: true } } } as Task;
+  const run = executor.execute(task, { messageId: 'next', role: 'user', parts: [{ text: 'continue' }],
+    metadata: { _principalId: 'apikey:alice' } });
+  const binding = registry.getBinding(task.id)!;
+  const id = randomUUID();
+  binding.sink.pushArtifact({ taskId: task.id, contextId: 'ctx', lastChunk: true,
+    artifact: { artifactId: 'file', parts: [{ raw: 'YQ==', mediaType: 'text/plain' }] } }, { id, seq: 0 });
+  binding.sink.pushStatus({ taskId: task.id, contextId: 'ctx', final: true, status: { state: TaskState.FAILED } });
+  binding.sink.finish();
+  const result = await run;
+  assert.equal(result.status.state, TaskState.FAILED);
+  assert.equal(result.metadata?.['vicoop.runtime'], undefined);
+  assert.equal(result.artifacts?.[0].artifactId, 'file');
+  assert.ok(sent.map(frame => parseDownFrame(frame)).some(frame => frame.type === 'task.ack' && frame.storedOutput?.id === id));
+});
+
+test('settled payment receipts preserve the stored-output confirmation for terminal files', async () => {
+  const { ws, sent } = makeWsCapture();
+  const registry = new Registry();
+  registry.registerAgent({ agentId: 'agent', clientId: 'client', ownerPrincipal: 'owner',
+    protocolCapabilities: ['caller-runtime-v1', EXECUTION_SCOPE_V1_CAPABILITY, CALLER_CONTEXT_V2_CAPABILITY, TASK_REPLAY_CAPABILITY],
+    agentCard: makeAgentCard(), allowedCallers: [], ws, connectedAt: 0 });
+  const executor = new WSForwardingExecutor('agent', registry, noopTaskStore());
+  Object.assign(executor, { currentGate: () => ({
+    open: async () => ({ kind: 'proceed', settlement: { mode: 'settled', metadata: { payment: 'paid' } } }),
+    authorizeDelivery: async () => undefined, clear: async () => {},
+  }) });
+  const task = { id: 'paid-file', contextId: 'ctx', status: { state: TaskState.SUBMITTED } } as Task;
+  const run = executor.execute(task, { messageId: 'in', role: 'user', parts: [{ text: 'work' }],
+    metadata: { _principalId: 'apikey:alice' } });
+  for (let i = 0; !registry.getBinding(task.id) && i < 100; i++) await delay(1);
+  const binding = registry.getBinding(task.id)!;
+  const id = randomUUID();
+  binding.sink.pushStatus({ taskId: task.id, contextId: 'ctx', final: true, status: {
+    state: TaskState.COMPLETED, message: { messageId: 'file', role: 'agent', parts: [{ raw: 'YQ==' }] },
+  } }, { seq: 0, id });
+  binding.sink.finish();
+  assert.equal((await run).status.message?.metadata?.payment, 'paid');
+  assert.ok(sent.map(frame => parseDownFrame(frame)).some(frame => frame.type === 'task.ack' && frame.storedOutput?.id === id));
 });

@@ -18,7 +18,7 @@ import {
   type TaskUpdate,
 } from '@a2x/sdk';
 import { randomUUID } from 'node:crypto';
-import type { ClientConnection, Registry, TaskBinding, TaskSink } from './registry.js';
+import type { ClientConnection, Registry, TaskBinding, TaskSink, OutputReceipt } from './registry.js';
 import { AsyncEventQueue } from './event-queue.js';
 import { estimateSerializedBytes } from './artifact-write-gate.js';
 import { pauseFor, resumeFor } from './ws-pause.js';
@@ -44,7 +44,8 @@ import {
   serializeCallerContext,
 } from './caller-context.js';
 import {
-  EXECUTION_MARKER_KEY, markMessageRequest, noteArtifactsChanged, supportsExecutionMarking, withExecutionMarker,
+  EXECUTION_MARKER_KEY, markMessageRequest, noteArtifactsChanged, supportsExecutionMarking, dispatchMetadata,
+  workspaceNotice,
 } from './execution-marker.js';
 import { ArtifactResidencyGate, sharedArtifactIngestGate } from './artifact-ingest-gate.js';
 import {
@@ -329,11 +330,11 @@ export class WSForwardingExecutor extends AgentExecutor {
   // back, so it asks the store not to read offloaded artifact bytes back
   // (PostgresTaskStore honours `readBack: false`; other stores ignore the
   // extra argument).
-  private async persistTask(taskId: string, update: TaskUpdate): Promise<void> {
+  private async persistTask(taskId: string, update: TaskUpdate, requireCommit = false): Promise<void> {
     const updateTask = this.taskStore.updateTask as (
-      this: TaskStore, taskId: string, update: TaskUpdate, options?: { readBack?: boolean },
+      this: TaskStore, taskId: string, update: TaskUpdate, options?: { readBack?: boolean; requireCommit?: boolean },
     ) => Promise<unknown>;
-    await updateTask.call(this.taskStore, taskId, update, { readBack: false });
+    await updateTask.call(this.taskStore, taskId, update, { readBack: false, ...(requireCommit ? { requireCommit: true } : {}) });
   }
 
   override async execute(task: Task, message: Message): Promise<Task> {
@@ -644,16 +645,21 @@ export class WSForwardingExecutor extends AgentExecutor {
         })
       : { charge: () => () => {}, residentBytes: 0, dispose: () => {} };
 
+    const outputReceipts = new WeakMap<object, OutputReceipt>();
+    const enqueue = (event: TaskStatusUpdateEvent | TaskArtifactUpdateEvent, receipt?: OutputReceipt) => {
+      if (receipt) outputReceipts.set(event, receipt);
+      return queue.push(event);
+    };
     const sink: TaskSink = {
       // A status frame's message waits in the same queue behind any artifact
       // being offloaded, so a producer that ignores acks could pile those up
       // just as it could artifacts. Charge its message so the same budget
       // paces it; released when the consume loop dequeues it.
-      pushStatus: (event) => {
-        if (!this.offloadSql) { queue.push(event); return; }
+      pushStatus: (event, receipt) => {
+        if (!this.offloadSql) { enqueue(event, receipt); return; }
         const release = residency.charge(estimateSerializedBytes(event));
         chargeReleases.set(event, release);
-        if (!queue.push(event)) release();
+        if (!enqueue(event, receipt)) release();
       },
       // Two synchronous steps the instant a frame is enqueued, both before the
       // next frame can arrive (only on the offload path):
@@ -664,12 +670,12 @@ export class WSForwardingExecutor extends AgentExecutor {
       //      agent's socket once the cap is crossed — the bound on RSS for a
       //      producer that ignores acks. Released when the consume loop offloads
       //      the frame, or now if the queue already closed (shed/teardown).
-      pushArtifact: (event) => {
-        if (!this.offloadSql) { queue.push(event); return; }
+      pushArtifact: (event, receipt) => {
+        if (!this.offloadSql) { enqueue(event, receipt); return; }
         const framed = { ...event, artifact: bufferizeArtifactFrame(event.artifact) };
         const release = residency.charge(residentFrameWeight(framed.artifact));
         chargeReleases.set(framed, release);
-        if (!queue.push(framed)) release();
+        if (!enqueue(framed, receipt)) release();
       },
       finish: () => queue.end(),
     };
@@ -740,6 +746,7 @@ export class WSForwardingExecutor extends AgentExecutor {
     let rejection: { code: string; message: string; suffix: string } | undefined;
     let interrupted: Task | undefined;
     let sent = false;
+    let resetMetadataChanged = false;
     let history = appendHistoryMessage(task.history ?? [], message);
     const scheme = executionScope && principalId ? operationCallerScheme({ principalId, actorId }) : undefined;
     const grantKey = scheme === 'federated' ? authorizationKey : directOperationGrant;
@@ -791,7 +798,8 @@ export class WSForwardingExecutor extends AgentExecutor {
         }
         return false;
       }
-      task.metadata = withExecutionMarker(task.metadata as Record<string, unknown> | undefined, executionId);
+      resetMetadataChanged = !!workspaceNotice(task.metadata);
+      task.metadata = dispatchMetadata(task.metadata, executionId);
       if (executionId !== undefined) delete task.artifacts;
       this.abortControllers.set(taskId, ac);
       task.history = history;
@@ -1073,6 +1081,21 @@ export class WSForwardingExecutor extends AgentExecutor {
       }
     };
 
+    // Confirm this individual file or reset notice only after the executor
+    // accepts and persists it. A later backend failure cannot revoke that write.
+    const storeOutput = async (receipt: OutputReceipt, update: TaskUpdate) => {
+      if (!executionScope || !executionId) return;
+      try {
+        await this.persistTask(taskId, { ...pending, ...update }, true);
+        pending = {};
+      } catch (error) {
+        logEvent('task_persist_error', { taskId, phase: 'caller_output_receipt', error: String(error) });
+        return;
+      }
+      this.registry.sendToAgent(this.agentId, { type: 'task.ack', taskId, executionId,
+        acceptedSeq: receipt.seq, storedOutput: { scope: executionScope.id, id: receipt.id } });
+    };
+
     try {
       armWatchdog();
       for await (let event of queue.iterate(ac.signal)) {
@@ -1173,7 +1196,9 @@ export class WSForwardingExecutor extends AgentExecutor {
             appendArtifactChunk(accumulatedArtifacts, retained);
             noteArtifactsChanged();
             task.artifacts = taskArtifacts(priorArtifacts, accumulatedArtifacts);
-            if (polling) {
+            const receipt = outputReceipts.get(event);
+            if (receipt) await storeOutput(receipt, { artifacts: task.artifacts });
+            else if (polling) {
               const hasFile = retained.artifact.parts.some(
                 part => 'raw' in part || 'url' in part || ARTIFACT_BLOB_REF_KEY in part,
               );
@@ -1197,7 +1222,14 @@ export class WSForwardingExecutor extends AgentExecutor {
             continue;
           }
         }
-        // status event
+        // Only a consumed notice can be reflected in the blocking response.
+        const receipt = outputReceipts.get(event);
+        const notice = workspaceNotice(event.metadata);
+        if (receipt && executionScope && notice) {
+          task.metadata = { ...task.metadata, 'vicoop.runtime': notice };
+          resetMetadataChanged = true;
+        }
+        const metadataUpdate = resetMetadataChanged ? { metadata: task.metadata } : {};
         if (event.final) sawFinalEvent = true;
         if (TERMINAL_STATES.has(event.status.state)) {
           // Settle before recording anything: a settlement failure replaces
@@ -1215,6 +1247,10 @@ export class WSForwardingExecutor extends AgentExecutor {
           if (accumulatedArtifacts.length > 0) {
             task.artifacts = taskArtifacts(priorArtifacts, accumulatedArtifacts);
           }
+          // Settlement may copy the message to attach payment metadata while
+          // retaining its file parts; a replacement failure has different parts.
+          if (receipt && event.status.message && terminal.status.message?.parts === event.status.message.parts)
+            await storeOutput(receipt, { status: task.status, history, ...metadataUpdate });
           yield withOrigin(terminal);
           break;
         }
@@ -1224,13 +1260,14 @@ export class WSForwardingExecutor extends AgentExecutor {
         task.status = event.status;
         // Polling/subscribing clients must see the suspended state while the
         // original streaming call remains open, and its subsequent resumption.
-        if ((previousState === TaskState.AUTH_REQUIRED) !== (event.status.state === TaskState.AUTH_REQUIRED)) {
+        if (receipt) await storeOutput(receipt, { status: task.status, history, ...metadataUpdate });
+        else if ((previousState === TaskState.AUTH_REQUIRED) !== (event.status.state === TaskState.AUTH_REQUIRED)) {
           // Approval can suspend all further frames. A failed transition must
           // surface even if there will be no later checkpoint to retry it.
-          await this.persistTask(taskId, { ...pending, status: task.status, history });
+          await this.persistTask(taskId, { ...pending, status: task.status, history, ...metadataUpdate });
           pending = {};
         } else if (polling) {
-          await checkpoint({ status: task.status, history }, event.final ||
+          await checkpoint({ status: task.status, history, ...metadataUpdate }, event.final ||
             previousState !== event.status.state || event.status.state !== TaskState.WORKING);
         }
         yield withOrigin(event);
@@ -1253,6 +1290,7 @@ export class WSForwardingExecutor extends AgentExecutor {
 
       try {
         await this.persistTask(taskId, {
+          ...(resetMetadataChanged ? { metadata: task.metadata } : {}),
           status: task.status,
           history: task.history,
           ...(accumulatedArtifacts.length > 0 ? { artifacts: task.artifacts } : {}),

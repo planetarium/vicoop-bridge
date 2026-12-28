@@ -14,20 +14,21 @@ function task(taskId: string, contextId = taskId, principalId = 'alice'): TaskAs
     caller: { version: 2, principal: { id: principalId }, attestations: [] },
     message: { role: 'user', messageId: taskId, parts: [{ kind: 'text', text: taskId }] } } as TaskAssignFrame;
 }
-function fixture(kind: 'claude' | 'codex', overrides = {}) {
+function fixture(kind: 'claude' | 'codex', overrides = {}, beforeFactory?: () => Promise<void>) {
   const started: string[] = [], stopped: string[] = [], closed: string[] = [];
   const gates = new Map<string, ReturnType<typeof gate>>();
   const cleanup = new Map<string, ReturnType<typeof gate>>();
   const options = CallerRuntimeConfig.parse({ image: `sha256:${'a'.repeat(64)}`, stateDirectory: '/fixture',
     fixedImageStorage: { image: `sha256:${'b'.repeat(64)}`, poolVolume: 'pool', capacityMiB: 4096, reserveMiB: 64, reservationBoundary: 'docker-filesystem' },
     concurrency: { perCaller: 2, global: 2 }, ...overrides });
-  const pool = { kind, options, initialize: async () => [], close: async () => {},
+  const pool = { kind, options, store: { touch() {}, restoreReceipt: () => undefined, workspaceReset: () => false }, initialize: async () => [], close: async () => {},
     acquireContext: async (id: string, context: string, _signal: AbortSignal, _principal: string, retained: () => void) => {
       retained(); return { id, context, name: context, recovered: false };
     },
     stopContext: async (_id: string, context: string) => { stopped.push(context); },
   } as unknown as DockerCallerRuntimePool;
   const backend = new CallerScopedBackend('agent', pool, async container => {
+    if (beforeFactory) await beforeFactory();
     let current: string | undefined;
     const worker: CallerWorker = { backend: { name: kind, async handle(t, emit) {
       current = t.taskId;
@@ -191,5 +192,98 @@ test('context allocation logs safe network diagnostics and releases the slot for
   const other = f.run(task('other', 'other', 'bob'));
   await other.done;
   assert.equal(other.frames.at(-1)?.type, 'task.complete');
+  await f.backend.close();
+});
+
+test('a saturated execution scheduler cannot evict an idle workspace for a rejected request', async () => {
+  const f = fixture('codex', { maxScopes: 2, queueLimit: 0, concurrency: { global: 1 },
+    retention: { evictWhenFull: true, minIdleMs: 0 } });
+  Object.assign(f.pool.store, { preparation: async () => undefined,
+    removable: () => true, lastUsed: () => 0 });
+  await f.run(task('one')).done;
+  const hold = f.hold('two');
+  const running = f.run(task('two', 'ctx', 'bob'));
+  await tick();
+  const rejected = f.run(task('three', 'ctx', 'carol'));
+  await rejected.done;
+  assert.match(JSON.stringify(rejected.frames), /runtime_capacity/);
+  hold.resolve();
+  await running.done;
+  await f.backend.close();
+});
+
+test('full with no eligible scope returns retained capacity immediately even with a busy scheduler', async () => {
+  const f = fixture('codex', { maxScopes: 1, concurrency: { global: 1, queueTimeoutMs: 1000 },
+    retention: { evictWhenFull: true, minIdleMs: 0 } });
+  Object.assign(f.pool.store, { preparation: async () => undefined });
+  const hold = f.hold('active');
+  const running = f.run(task('active'));
+  await tick();
+  const denied = f.run(task('new', 'other', 'bob'));
+  await denied.done;
+  assert.match(JSON.stringify(denied.frames), /runtime_capacity/);
+  hold.resolve();
+  await running.done;
+  await f.backend.close();
+});
+
+test('cached context workers repeat a reset until a stored-output receipt clears it', async () => {
+  const f = fixture('codex');
+  let reset = true;
+  Object.assign(f.pool.store, { workspaceReset: () => reset, resetReceipt: () => 'cbd7d219-bf92-432d-83db-559630fd4872' });
+  for (const key of ['first', 'again', 'confirmed']) {
+    if (key === 'confirmed') reset = false;
+    const turn = f.run(task(key, 'context'));
+    await turn.done;
+    assert.equal(turn.frames.some(frame => frame.type === 'task.status' && frame.callerOutputId), reset);
+  }
+  await f.backend.close();
+});
+
+test('a returning caller spends one queue deadline across removal and scheduler waits', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10_000 });
+  const f = fixture('codex', { maxScopes: 2, concurrency: { global: 1, queueTimeoutMs: 1000 } });
+  Object.assign(f.pool.store, { removable: () => true, beginRemoval: async () => {} });
+  const deleting = gate(), releaseDeletion = gate();
+  Object.assign(f.pool, { validateRetainedStorage: async () => {},
+    remove: async () => { deleting.resolve(); await releaseDeletion.promise; } });
+  await f.run(task('original')).done;
+  const removal = f.backend.removeIdle(scopeDigest('agent', 'alice'));
+  await deleting.promise;
+  const hold = f.hold('occupy');
+  const occupying = f.run(task('occupy', 'other', 'bob'));
+  await tick();
+  const returning = f.run(task('return'));
+  t.mock.timers.tick(650);
+  releaseDeletion.resolve();
+  await removal;
+  await tick();
+  t.mock.timers.tick(351);
+  await returning.done;
+  assert.match(JSON.stringify(returning.frames), /runtime_queue_timeout/);
+  hold.resolve();
+  await occupying.done;
+  await f.backend.close();
+});
+
+test('a reset receipt cleared by a sibling during worker construction cannot fail the slower request', async () => {
+  const waiting = gate(), resume = gate();
+  let first = true, pending = true;
+  const f = fixture('codex', {}, async () => {
+    if (first) { first = false; waiting.resolve(); await resume.promise; }
+  });
+  Object.assign(f.pool.store, { workspaceReset: () => pending, resetReceipt: () => {
+    assert.ok(pending, 'the sibling already confirmed this receipt');
+    return '5e3cfb2a-27a0-4cb8-8216-b4c41505c12a';
+  } });
+  const slow = f.run(task('slow'));
+  await waiting.promise;
+  const fast = f.run(task('fast'));
+  await fast.done;
+  assert.ok(fast.frames.some(frame => frame.type === 'task.status' && frame.callerOutputId));
+  pending = false;
+  resume.resolve();
+  await slow.done;
+  assert.equal(slow.frames.at(-1)?.type, 'task.complete');
   await f.backend.close();
 });

@@ -11,7 +11,11 @@ import {
   type CallerWorker,
 } from './caller-scoped-backend.js';
 import { CallerRuntimeConfig } from './caller-runtime-config.js';
-import { scopeDigest } from './caller-runtime-store.js';
+import { CallerRuntimeStore, scopeDigest } from './caller-runtime-store.js';
+import { onlineCallerAdmin } from './caller-runtime-control.js';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import type { CallerRuntimeLifecycle } from './caller-runtime-store.js';
 import { setImmediate as flush } from 'node:timers/promises';
 import { CallerEnvironmentPendingError, CallerAllocationIncompleteError, CallerOrphanedResourcesError, CallerStorageMissingError, CallerStorageLimitError, type DockerCallerRuntimePool } from './caller-runtime-docker.js';
@@ -59,7 +63,7 @@ function fixture(handle?: Backend['handle'], opts = {}) {
   const pool = {
     kind: 'claude',
     options: { ...options, ...opts },
-    initialize: async () => [],
+    store: { touch() {}, restoreReceipt: () => undefined, workspaceReset: () => false }, initialize: async () => [],
     acquire: async (
       id: string,
       _signal?: AbortSignal,
@@ -1098,4 +1102,187 @@ test('cancellation during image resolution leaves the caller unallocated and rel
   assert.equal(f.allocations.length, 0);
   assert.equal((await f.run()).at(-1)?.type, 'task.complete');
   await f.backend.close();
+});
+
+async function retentionFixture(t: TestContext, config: object, handle?: Backend['handle']) {
+  const dir = await mkdtemp(join(tmpdir(), 'caller-retention-'));
+  const store = new CallerRuntimeStore(dir, 'agent');
+  const f = fixture(handle, { ...CallerRuntimeConfig.parse({ ...options, maxScopes: 2, ...config }), stateDirectory: dir });
+  const acquire = f.pool.acquire.bind(f.pool);
+  Object.assign(f.pool, {
+    store,
+    async initialize() { await store.lock(); await store.enableRetentionTracking(); return store.scopes(); },
+    async acquire(...args: Parameters<typeof acquire>) {
+      const container = await acquire(...args);
+      await store.reserve(args[0], 'claude', args[2]);
+      await store.markAllocationComplete(args[0]);
+      return container;
+    },
+    async describe(id: string) { return { lastUsedAt: new Date(store.lastUsed(id)!).toISOString() }; },
+    async validateRetainedStorage() {},
+    async remove(id: string) { await f.pool.stop(id); await store.forget(id); },
+    async close() { await store.unlock(); },
+  });
+  await f.backend.initialize();
+  t.after(async () => { await f.backend.close(); await rm(dir, { recursive: true, force: true }); });
+  return { ...f, store, dir };
+}
+
+test('default retention keeps idle scopes, opt-in LRU chooses the oldest eligible request after minIdleMs', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const disabled = await retentionFixture(t, { maxScopes: 1 });
+  await disabled.run();
+  t.mock.timers.tick(100_000);
+  assert.match(JSON.stringify(await disabled.run(task('bob'))), /runtime_capacity/);
+  assert.equal(disabled.stops.length, 0);
+  const f = await retentionFixture(t, { retention: { evictWhenFull: true, minIdleMs: 100 } });
+  await f.run(task('alice'));
+  t.mock.timers.tick(20);
+  await f.run(task('bob'));
+  assert.match(JSON.stringify(await f.run(task('carol'))), /runtime_capacity/);
+  t.mock.timers.tick(150);
+  await f.run(task('alice'));
+  assert.equal((await f.run(task('carol'))).at(-1)?.type, 'task.complete');
+  assert.deepEqual(f.stops, [scopeDigest('agent', 'bob')]);
+  assert.ok(await f.store.findPrincipal('alice'));
+});
+
+test('online removal rejects busy, queued and undelivered scopes; acquire racing committed removal uses a clean worker', async t => {
+  let resume!: () => void, entered!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const pendingApproval = new Promise<void>(resolve => { resume = resolve; });
+  const f = await retentionFixture(t, { retention: { evictWhenFull: true, minIdleMs: 0 } }, async (task, emit) => {
+    if (task.taskId === 'approval') { entered(); await pendingApproval; }
+    emit({ type: 'task.complete', taskId: task.taskId, status: { state: 'completed' } });
+  });
+  await f.backend.startAdministration();
+  const id = scopeDigest('agent', 'alice');
+  const admin = (target?: string) => onlineCallerAdmin(f.dir, 'agent', 'claude', target);
+  const active = f.run(task('alice', 'same', 'approval'));
+  await started;
+  const queued = f.run(task('alice', 'same', 'queued'));
+  await assert.rejects(admin(id), /refused/);
+  const list = await admin() as { retainedScopes: number; maxScopes: number; scopes: { lastUsedAt: string }[] };
+  assert.deepEqual([list.retainedScopes, list.maxScopes], [1, 2]);
+  assert.ok(Date.parse(list.scopes[0].lastUsedAt));
+  resume();
+  await Promise.all([active, queued]);
+  const receipt = f.store.holdFileDelivery(id, 'pending');
+  await assert.rejects(admin(id), /refused/);
+  f.store.confirmStoredOutput(id, 'pending', receipt);
+  let removed!: () => void, wait!: () => void;
+  const removing = new Promise<void>(resolve => { removed = resolve; });
+  const gate = new Promise<void>(resolve => { wait = resolve; });
+  const original = f.pool.remove.bind(f.pool);
+  f.pool.remove = async (...args) => { removed(); await gate; await original(...args); };
+  const deletion = admin(id);
+  await removing;
+  const returning = f.run(task('alice'));
+  assert.ok((await f.store.scopes()).includes(id));
+  assert.equal(f.workers.length, 1);
+  wait();
+  await deletion;
+  const frames = await returning;
+  assert.match(JSON.stringify(frames), /"workspaceReset":true,"workspaceRestored":false/);
+  assert.equal(frames.at(-1)?.type, 'task.complete');
+  assert.equal(f.workers.length, 2);
+  f.store.confirmStoredOutput(id, task('alice').executionId!, f.store.resetReceipt(id));
+  assert.doesNotMatch(JSON.stringify(await f.run()), /workspaceReset/);
+});
+
+test('expiration removes only idle complete scopes; persisted setup and context intents hold capacity', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_000_000 });
+  const f = await retentionFixture(t, { retention: { expireAfterMs: 100, minIdleMs: 0 } });
+  const alice = scopeDigest('agent', 'alice'), bob = scopeDigest('agent', 'bob');
+  await f.run();
+  await f.run(task('bob'));
+  await f.store.setPreparation(bob, 'v2', false);
+  t.mock.timers.tick(101);
+  // Queue behind this expiry pass through the same maintenance barrier.
+  await assert.rejects(f.backend.removeIdle(bob), /busy or incomplete/);
+  assert.deepEqual(await f.store.scopes(), [bob]);
+  assert.equal(f.store.workspaceReset(alice), true);
+  await f.store.setPreparation(bob, 'v2', true);
+  await f.store.reserveContext(bob, 'a'.repeat(64), 1);
+  await assert.rejects(f.backend.removeIdle(bob), /busy or incomplete/);
+});
+
+test('eviction skips unavailable storage and refuses pending setup before selecting a victim', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const f = await retentionFixture(t, { retention: { evictWhenFull: true, minIdleMs: 0 } });
+  await f.run(task('alice'));
+  t.mock.timers.tick(10);
+  await f.run(task('bob'));
+  const alice = scopeDigest('agent', 'alice'), bob = scopeDigest('agent', 'bob');
+  await f.store.setPrincipalPreparation('carol', 'private');
+  assert.match(JSON.stringify(await f.run(task('carol'))), /runtime_setup_pending/);
+  assert.deepEqual(f.stops, []);
+  f.pool.validateRetainedStorage = async id => { if (id === alice) throw new Error('foreign consumer'); };
+  assert.equal((await f.run(task('dave'))).at(-1)?.type, 'task.complete');
+  assert.deepEqual(f.stops, [bob]);
+  assert.equal(f.store.removal(alice), undefined);
+});
+
+test('cancellation during removal preflight releases the waiter and preserves the victim', async t => {
+  const f = await retentionFixture(t, { maxScopes: 1, retention: { evictWhenFull: true, minIdleMs: 0 } });
+  await f.run();
+  const controller = new AbortController();
+  let checking!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { checking = resolve; });
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  f.pool.validateRetainedStorage = async () => { checking(); await blocked; };
+  const waiter = f.run(task('bob'), controller.signal);
+  await entered;
+  controller.abort();
+  assert.match(JSON.stringify(await waiter), /runtime_canceled/);
+  release();
+  await flush();
+  assert.deepEqual(f.stops, []);
+  assert.ok(await f.store.findPrincipal('alice'));
+});
+
+test('unreadable managed input leaves the LRU workspace intact', async t => {
+  const f = await retentionFixture(t, { maxScopes: 1, retention: { evictWhenFull: true, minIdleMs: 0 } });
+  await f.run();
+  const bob = task('bob');
+  const frames = await managedDelivery.run({ readInput: async () => { throw new Error('gone'); } }, () => f.run({
+    ...bob, managedInputIndices: [0], message: { ...bob.message,
+      parts: [{ kind: 'file', file: { name: 'request.png', mimeType: 'image/png', uri: 'https://fixture.invalid/input' } }] },
+  }));
+  assert.match(JSON.stringify(frames), /invalid_attachment/);
+  assert.deepEqual(f.stops, []);
+  assert.ok(await f.store.findPrincipal('alice'));
+});
+
+test('slow retention admission sends working heartbeats until the execution takes over', async t => {
+  const f = await retentionFixture(t, { maxScopes: 1, retention: { evictWhenFull: true, minIdleMs: 0 } });
+  await f.run();
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let entered!: () => void, release!: () => void;
+  const checking = new Promise<void>(resolve => { entered = resolve; });
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  f.pool.validateRetainedStorage = async () => { entered(); await blocked; };
+  const frames: UpFrame[] = [];
+  const work = f.backend.handle(task('bob'), frame => frames.push(frame), new AbortController().signal);
+  try {
+    await checking;
+    for (let n = 0; n < 3; n++) t.mock.timers.tick(5000);
+    assert.equal(frames.filter(frame => frame.type === 'task.status' &&
+      (frame.metadata?.['vicoop.runtime'] as { phase?: string })?.phase === 'admission').length, 3);
+  } finally { release(); await work; }
+  const count = frames.length;
+  t.mock.timers.tick(15000);
+  assert.equal(frames.length, count);
+});
+
+test('empty requests cannot evict a charged caller', async t => {
+  const f = await retentionFixture(t, { maxScopes: 1, retention: { evictWhenFull: true, minIdleMs: 0 } });
+  await f.run();
+  const bob = task('bob');
+  for (const parts of [[], [{kind: 'text' as const, text: ''}]]) {
+    const frames = await f.run({ ...bob, message: { ...bob.message, parts } });
+    assert.match(JSON.stringify(frames.at(-1)), /empty_prompt/);
+  }
+  assert.deepEqual(f.stops, []);
+  assert.deepEqual(await f.store.scopes(), [scopeDigest('agent', 'alice')]);
 });

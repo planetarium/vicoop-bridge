@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { encodeFrame, parseUpFrame, TASK_REPLAY_CAPABILITY } from '@vicoop-bridge/protocol';
@@ -43,14 +43,14 @@ async function waitFor(predicate: () => boolean, description: string) {
 // Only Docker's byte reader is replaced. Production delivery emits through the
 // real Client and socket, with replay negotiation and deliberately withheld ACKs.
 async function exerciseBatch(config: CallerFileDeliveryOptions, count: number, size: number,
-  scopes: number, oldBudget = false, replay = false) {
+  scopes: number, oldBudget = false, replay = false, disableReplayBuffer = false) {
   const server = createServer();
   const wss = new WebSocketServer({ server, path: '/connect' });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const url = `ws://127.0.0.1:${(server.address() as AddressInfo).port}`;
   const bytes = Buffer.alloc(size, 0x9d).toString('base64');
   const digest = createHash('sha256').update(Buffer.from(bytes, 'base64')).digest('hex');
-  const artifacts: Array<{ taskId: string; seq: number | undefined; name: string | undefined }> = [];
+  const artifacts: Array<{ receipt: string; taskId: string; seq: number | undefined; name: string | undefined }> = [];
   const terminals: Array<{ taskId: string; executionId: string; seq: number }> = [];
   const failures: string[] = [];
   let socket!: WebSocket, connections = 0, active = 0, maxActive = 0;
@@ -82,17 +82,30 @@ async function exerciseBatch(config: CallerFileDeliveryOptions, count: number, s
         if (part.kind !== 'file') throw Error('missing file');
         assert.equal(part.file.bytes?.length, bytes.length);
         assert.equal(createHash('sha256').update(Buffer.from(part.file.bytes!, 'base64')).digest('hex'), digest);
-        artifacts.push({ taskId: frame.taskId, seq: frame.seq, name: part.file.name });
+        assert.ok(frame.callerOutputId);
+        artifacts.push({ receipt: frame.callerOutputId, taskId: frame.taskId, seq: frame.seq, name: part.file.name });
       } else if (frame.type === 'task.complete') {
         assert.ok(frame.executionId && frame.seq !== undefined);
         terminals.push({ taskId: frame.taskId, executionId: frame.executionId, seq: frame.seq });
       } else if (frame.type === 'task.fail') failures.push(frame.error.code);
     });
   });
+  const holds = new Map<string, { scope: string; execution: string }>();
   const client = new Client({ serverUrl: url, token: 'test', agentId: 'agent', backendKind: 'claude',
+    ...(disableReplayBuffer ? { maxPendingFrames: 0 } : {}),
     maxPendingBytes: oldBudget ? 18 * MiB : callerFilePendingBytes(config, scopes),
     heartbeatIntervalMs: 0, reconnectDelayMs: oldBudget ? 60_000 : 10, logLevel: 'silent',
-    backend: { name: 'file-retention', requiresCallerScope: true, handle: async (task, emit, signal) => {
+    backend: { name: 'file-retention', requiresCallerScope: true,
+      holdFileDelivery(scope, execution) {
+        const id = randomUUID();
+        holds.set(id, { scope, execution });
+        return id;
+      },
+      confirmStoredOutput(scope, execution, receipt) {
+        assert.deepEqual(holds.get(receipt), { scope, execution });
+        holds.delete(receipt);
+      },
+      handle: async (task, emit, signal) => {
       active++; maxActive = Math.max(active, maxActive);
       try {
         if (++entered === scopes) release();
@@ -134,6 +147,15 @@ async function exerciseBatch(config: CallerFileDeliveryOptions, count: number, s
     // released by sending a second full batch on the same caller scopes.
     for (const terminal of terminals.slice(-scopes)) socket.send(encodeFrame({ type: 'task.ack',
       taskId: terminal.taskId, executionId: terminal.executionId, acceptedSeq: terminal.seq }));
+    // A transport ACK covers only the queue; the output receipt follows storage.
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(holds.size, scopes * count);
+    for (const artifact of artifacts.slice(0, scopes * count)) {
+      const held = holds.get(artifact.receipt)!;
+      socket.send(encodeFrame({ type: 'task.ack', taskId: artifact.taskId, executionId: held.execution,
+        acceptedSeq: artifact.seq!, storedOutput: { scope: held.scope, id: artifact.receipt } }));
+    }
+    await waitFor(() => holds.size === 0, 'file delivery remained blocked after cumulative acknowledgement');
     const previousTerminals = terminals.length, previousArtifacts = artifacts.length;
     entered = 0;
     gate = new Promise<void>(resolve => { release = resolve; });
@@ -163,4 +185,8 @@ test('real Client + delayed ACK: sixteen files exhaust the configured aggregate 
 
 test('real Client + delayed ACK: simultaneous full caller batches survive reconnect replay and reuse', async () => {
   await exerciseBatch(CallerFileDeliveryConfig.parse(roots), 4, 6 * MiB, 2, false, true);
+});
+
+test('durable output confirmation is independent of the replay buffer', async () => {
+  await exerciseBatch(CallerFileDeliveryConfig.parse(roots), 1, 32, 1, false, false, true);
 });

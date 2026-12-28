@@ -139,6 +139,11 @@ const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 const DEFAULT_COLLISION_BACKOFF_MS = 300_000;
 
 type TaskUpFrame = Extract<UpFrame, { taskId: string }>;
+function carriesFile(frame: UpFrame): boolean {
+  const parts = frame.type === 'task.artifact' ? frame.artifact.parts :
+    frame.type === 'task.complete' || frame.type === 'task.status' ? frame.status.message?.parts : undefined;
+  return parts?.some(part => part.kind === 'file') ?? false;
+}
 interface ClientRun {
   uploadHeartbeat?: () => void;
   controller: AbortController;
@@ -490,6 +495,8 @@ export class Client {
           break;
         case 'task.ack':
           this.acknowledgeFrames(frame.executionId, frame.acceptedSeq);
+          if (frame.storedOutput)
+            this.opts.backend.confirmStoredOutput?.(frame.storedOutput.scope, frame.executionId, frame.storedOutput.id);
           break;
         case 'task.assign':
           if (this.opts.backend.requiresCallerScope && (!this.callerScopeReady ||
@@ -1189,15 +1196,21 @@ export async function processTask(
   const backendTok = safeToken(deps.backend.name);
   deps.logger.info(`backend.start taskId=${taskTok} backend=${backendTok}`);
   try {
+    const trackFiles = (forward: Emit): Emit => output => {
+      if (frame.executionScope && frame.executionId && deps.backend.holdFileDelivery &&
+          (output.type === 'task.status' || output.type === 'task.complete' || output.type === 'task.artifact') && carriesFile(output))
+        output = { ...output, callerOutputId: deps.backend.holdFileDelivery(frame.executionScope.id, frame.executionId) };
+      forward(output);
+    };
     if (deps.upload) {
       const delivery = new AttachmentDelivery(frame.taskId, deps.upload, emit, signal);
       try {
-        await managedDelivery.run({ readInput: deps.readInput }, () => deps.backend.handle(frame, f => delivery.send(f), signal));
+        await managedDelivery.run({ readInput: deps.readInput }, () => deps.backend.handle(frame, trackFiles(f => delivery.send(f)), signal));
       } finally {
         await delivery.settle();
       }
     } else {
-      await deps.backend.handle(frame, emit, signal);
+      await deps.backend.handle(frame, trackFiles(emit), signal);
     }
     const elapsedMs = Date.now() - startedAt;
     const terminal = state.terminal;

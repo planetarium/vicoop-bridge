@@ -17,6 +17,22 @@ const base = {
 };
 const shared = { name: "docs", volume: "company-docs-v1" };
 
+test("shared named volume cannot expose the host archive directory", async t => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), "archive-volume-")));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const options = CallerRuntimeConfig.parse({ ...base, stateDirectory: join(directory, "state"),
+    sharedVolumes: [shared], retention: { archive: { enabled: true } }, fixedImageStorage: {
+      image: base.image, poolVolume: "private-pool", capacityMiB: 1024, reserveMiB: 64, reservationBoundary: "docker-filesystem",
+    } });
+  const pool = new DockerCallerRuntimePool("claude", options, "agent", async args => {
+    const info = args[0] === "image" ? { Config: {} } : {
+      Name: shared.volume, Driver: "local", Options: {}, Mountpoint: directory,
+    };
+    return { exitCode: 0, stderr: "", stdout: JSON.stringify([info]) };
+  });
+  await assert.rejects(pool.initialize(), /shared volume/);
+});
+
 test("shared volume configuration rejects path injection, reserved names and ambiguity", () => {
   assert.deepEqual(CallerRuntimeConfig.parse(base).sharedVolumes, []);
   for (const entry of [

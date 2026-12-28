@@ -32,6 +32,25 @@ export function withExecutionMarker(
   return Object.keys(rest).length > 0 ? rest : undefined;
 }
 
+// Accept only the runtime fields understood by blocking and polling clients.
+export function workspaceNotice(metadata: Record<string, unknown> | undefined) {
+  const runtime = metadata?.['vicoop.runtime'] as Record<string, unknown> | undefined;
+  if (runtime?.archiveRestored === true)
+    return { archiveRestored: true, workspaceRestored: runtime.workspaceRestored === true,
+      ...(runtime.conversationPending === true ? { conversationPending: true } : { conversationReset: runtime.conversationReset !== false }),
+      ...(runtime.workspaceReset === true ? { workspaceReset: true } : {}) };
+  if (runtime?.workspaceReset === true) return { workspaceReset: true, workspaceRestored: false,
+    ...(runtime.conversationPending === true ? { conversationPending: true } : { conversationReset: runtime.conversationReset !== false }) };
+}
+// Notices describe a specific execution. Clear the previous turn's notice in
+// the same write that publishes the new dispatch to polling clients.
+export function dispatchMetadata(metadata: Record<string, unknown> | undefined, executionId: string | undefined) {
+  const next = withExecutionMarker(metadata, executionId);
+  if (next && workspaceNotice(next))
+    delete next['vicoop.runtime'];
+  return next;
+}
+
 // Request-scoped dispatch state. Each agent A2A request runs inside its own
 // holder (http.tsx). Requests without a holder (admin, maintenance) and
 // non-message requests (tasks/cancel, tasks/get) are not guarded.

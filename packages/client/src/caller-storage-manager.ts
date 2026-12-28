@@ -8,7 +8,8 @@ import { setTimeout } from 'node:timers/promises';
 import { openCallerDatabase } from './caller-runtime-sqlite.js';
 
 export interface StorageRequest {
-  action: 'create' | 'probe' | 'attach' | 'check' | 'delete';
+  action: 'create' | 'probe' | 'attach' | 'check' | 'delete' | 'backup' | 'restore';
+  digest?: string;
   key: string;
   uuid: string;
   size: number;
@@ -20,14 +21,16 @@ function requireState(condition: unknown, message: string): asserts condition {
 }
 export function parseStorageRequest(args: readonly string[]): StorageRequest {
   const [action, key, uuid, sizeText, budgetText, reserveText] = args;
-  requireState(args.length === 6 && ['create', 'probe', 'attach', 'check', 'delete'].includes(action), 'invalid action');
+  requireState(action === 'restore' ? args.length === 7 && /^[a-f0-9]{64}$/.test(args[6]) :
+    args.length === 6 && ['create', 'probe', 'attach', 'check', 'delete', 'backup'].includes(action), 'invalid action');
   requireState(/^[a-f0-9]{64}$/.test(key), 'invalid storage key');
   requireState(/^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(uuid), 'invalid UUID');
   requireState([sizeText, budgetText, reserveText].every(v => /^[0-9]+$/.test(v)), 'invalid capacity');
   const [size, budget, reserve] = [sizeText, budgetText, reserveText].map(Number);
   requireState([size, budget, reserve].every(Number.isSafeInteger) && size >= 64 * 1048576 &&
     size <= 65536 * 1048576 && budget >= size && reserve >= 0, 'invalid capacity');
-  return { action: action as StorageRequest['action'], key, uuid, size, budget, reserve };
+  return { action: action as StorageRequest['action'], key, uuid, size, budget, reserve,
+    ...(action === 'restore' ? { digest: args[6] } : {}) };
 }
 function isSymlink(path: string): boolean {
   try { return lstatSync(path).isSymbolicLink(); }
@@ -79,13 +82,16 @@ export async function runStorageManager(request: StorageRequest, options: {
   root?: string;
   aliases?: string;
   mount?: string;
+  archive?: string;
   run?: (...args: string[]) => string;
-} = {}): Promise<{ uuid: string; bytes: number } | undefined> {
+} = {}): Promise<{ uuid: string; bytes: number; digest?: string } | undefined> {
   const { action, key, uuid, size, budget, reserve } = request;
   const root = options.root ?? '/pool/managed';
   const aliases = options.aliases ?? '/dev/disk/by-uuid';
   const mount = options.mount ?? '/mnt/image';
   const run = options.run ?? linux;
+  const archive = options.archive ?? '/archive.img';
+  const digest = (path: string) => run('sha256sum', path).split(/\s/)[0];
   prepareStoragePool(root);
   const db = await openCallerDatabase(join(root, 'catalog.sqlite'));
   try {
@@ -109,15 +115,22 @@ export async function runStorageManager(request: StorageRequest, options: {
     if (!policy) db.prepare('INSERT INTO policy VALUES (?,?)').run(budget, reserve);
     else requireState(policy.budget === budget && policy.reserve === reserve, 'pool policy differs from existing catalog');
     syncPath(root, true);
+    const newAllocation = !row && (action === 'create' || action === 'probe');
     if (row) {
       requireState(row.uuid === uuid && row.size === size, 'retained storage identity/capacity mismatch');
-    } else if (action === 'create' || action === 'probe') {
+    } else if (action === 'create' || action === 'probe' || action === 'restore') {
       requireState(!existsSync(image), 'unrecorded image; inspect pool');
       const { used } = db.prepare('SELECT coalesce(sum(size),0) AS used FROM images').get() as { used: number };
       const space = statfsSync(root);
       requireState(used + size <= budget, 'pool capacity exhausted');
       requireState(space.bavail * space.bsize >= size + reserve, 'pool free-space reserve would be exhausted');
-      db.prepare('INSERT INTO images VALUES (?,?,?,?)').run(key, uuid, size, 'allocating');
+      db.prepare('INSERT INTO images VALUES (?,?,?,?)').run(key, uuid, size,
+        action === 'restore' ? 'restoring' : 'allocating');
+      row = { uuid, size, state: action === 'restore' ? 'restoring' : 'allocating' };
+    } else {
+      throw new Error('retained storage catalog entry missing');
+    }
+    if (newAllocation) {
       // Autocommit + synchronous FULL charges the intent before any allocation.
       // Interrupted formatting is never retried over potentially retained data.
       const fd = openSync(image, 'wx', 0o600);
@@ -150,8 +163,31 @@ export async function runStorageManager(request: StorageRequest, options: {
       requireState(statSync(image).blocks * 512 >= size, 'backing filesystem did not retain allocation');
       db.prepare("UPDATE images SET state='ready' WHERE key=?").run(key);
       row = { uuid, size, state: 'ready' };
-    } else {
-      throw new Error('retained storage catalog entry missing');
+    }
+
+    if (action === 'restore') {
+      requireState(statSync(archive).isFile() && statSync(archive).size === size &&
+        digest(archive) === request.digest, 'archive verification failed');
+      if (row.state === 'restoring') {
+        requireState(!existsSync(image) || !run('losetup', '-j', image), 'partial restore is attached');
+        // An interrupted attempt may have charged the catalog without
+        // allocating any blocks. Recheck physical reserve on every retry.
+        const allocated = existsSync(image) ? statSync(image).blocks * 512 : 0;
+        const space = statfsSync(root);
+        requireState(space.bavail * space.bsize >= Math.max(0, size - allocated) + reserve,
+          'pool free-space reserve would be exhausted');
+        const fd = openSync(image, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
+        try {
+          run('fallocate', '--length', String(size), image);
+          run('dd', 'if=' + archive, 'of=' + image, 'bs=4M', 'conv=notrunc,fsync', 'status=none');
+          fsyncSync(fd);
+        } finally { closeSync(fd); }
+        syncPath(root, true);
+      }
+      requireState((row.state === 'restoring' || row.state === 'ready') && digest(image) === request.digest,
+        'restored image verification failed');
+      db.prepare("UPDATE images SET state='ready' WHERE key=?").run(key);
+      row.state = 'ready';
     }
 
     const alias = join(aliases, uuid);
@@ -193,6 +229,18 @@ export async function runStorageManager(request: StorageRequest, options: {
       'retained image missing, resized or no longer allocated');
     requireState(run('blkid', '-p', '-s', 'UUID', '-o', 'value', image) === uuid, 'filesystem UUID mismatch');
     requireState(run('blkid', '-p', '-s', 'TYPE', '-o', 'value', image) === 'ext4', 'filesystem type mismatch');
+    if (action === 'backup') {
+      // A stopped Docker consumer releases its ext4 mount. Lazy loop detach
+      // remains visible while any other mount is live; refuse that snapshot.
+      for (const line of run('losetup', '-j', image).split('\n').filter(Boolean))
+        run('losetup', '-d', line.split(':', 1)[0]);
+      requireState(!run('losetup', '-j', image), 'cannot archive mounted storage');
+      run('e2fsck', '-fn', image);
+      run('dd', 'if=' + image, 'of=' + archive, 'bs=4M', 'conv=fsync', 'status=none');
+      const hash = digest(image);
+      requireState(/^[a-f0-9]{64}$/.test(hash) && digest(archive) === hash, 'archive verification failed');
+      return { uuid, bytes: size, digest: hash };
+    }
     if (action === 'check') return;
     const loop = run('losetup', '--find', '--show', '--nooverlap', image);
     requireState(run('blkid', '-p', '-s', 'UUID', '-o', 'value', loop) === uuid, 'attached device UUID mismatch');

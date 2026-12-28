@@ -1,3 +1,4 @@
+import { onlineCallerAdmin } from './caller-runtime-control.js';
 import { longestMatch, object } from '@optique/core/constructs';
 import { optional } from '@optique/core/modifiers';
 import { argument, command, constant, option } from '@optique/core/primitives';
@@ -13,7 +14,7 @@ function commonOptions() {
   return {
     action: constant('caller-state' as const),
     config: optional(option('--config', string({ metavar: 'PATH' }), {
-      description: message`Agent config; defaults to the canonical config.json. Stop the daemon before administration.`,
+      description: message`Agent config; defaults to the canonical config.json.`,
     })),
     backend: optional(option('--backend', choice(['claude', 'codex'] as const), {
       description: message`Backend state to manage; defaults to the backend selected in config.`,
@@ -28,7 +29,7 @@ const principal = () => option('--principal', string({ metavar: 'ID' }), {
 });
 export const callerContainerCommands = longestMatch(
   command('list', object(commonOptions()), {
-    brief: message`List retained caller scopes as JSON (daemon must be stopped).`,
+    brief: message`List retained caller scopes and capacity as JSON.`,
   }),
   command('inspect', object({ ...commonOptions(), inspectPrincipal: principal() }), {
     brief: message`Look up a retained environment by exact principal ID (daemon must be stopped).`,
@@ -53,7 +54,7 @@ export const callerContainerCommands = longestMatch(
     brief: message`Remove a stopped caller container/network; retain its files and recreate it on the next request.`,
   }),
   command('remove', object({ ...commonOptions(), deleteScope: scope() }), {
-    brief: message`Delete a stopped caller's container, network, workspace, sessions and scope record.`,
+    brief: message`Permanently remove an idle caller and its workspace.`,
   }),
 );
 
@@ -69,7 +70,7 @@ export const callerStateCmd = command(
       description: message`Retain files and remove the stopped container; equivalent to container recreate SCOPE.`,
     })),
   }),
-  { brief: message`Compatibility alias for container list/recreate/remove. Stop the daemon first.` },
+  { brief: message`Compatibility alias for container list/recreate/remove.` },
 );
 export async function runCallerState(args: {
   config?: string;
@@ -103,6 +104,13 @@ export async function runCallerState(args: {
   const options = CallerRuntimeConfig.parse(
     config.backends?.[kind]?.caller_runtime,
   );
+  if (!args.validate && [args.inspectPrincipal, args.preparePrincipal, args.setupPrincipal, args.recreateScope, args.recoverScope].every(value => value === undefined)) {
+    const live = await onlineCallerAdmin(options.stateDirectory, config.agent_id, kind, args.deleteScope);
+    if (live !== undefined) {
+      console.log(JSON.stringify({ config: configPath, backend: kind, ...live as object }, null, 2));
+      return;
+    }
+  }
   const pool = new DockerCallerRuntimePool(kind, options, config.agent_id);
   const ids = await pool.initialize(false, (args.validate ?? false) || args.recoverScope !== undefined || args.preparePrincipal !== undefined || (args.setupPrincipal !== undefined && !args.setupPending));
   try {
@@ -111,10 +119,11 @@ export async function runCallerState(args: {
     if (args.preparePrincipal !== undefined) await pool.prepare(args.preparePrincipal);
     const selected = args.inspectPrincipal === undefined ? undefined : await pool.store.findPrincipal(args.inspectPrincipal);
     const selectedPreparation = args.inspectPrincipal === undefined ? undefined : await pool.store.preparation(scopeDigest(config.agent_id, args.inspectPrincipal));
-    if (args.inspectPrincipal !== undefined && !selected && !selectedPreparation) throw new Error('unknown principal; legacy scopes without an observed identity cannot be looked up by principal');
+    if (args.inspectPrincipal !== undefined && !selected && !selectedPreparation && !pool.store.archive(scopeDigest(config.agent_id, args.inspectPrincipal))) throw new Error('unknown principal; legacy scopes without an observed identity cannot be looked up by principal');
     const target = args.deleteScope ?? args.recreateScope;
     if (target !== undefined) {
-      if (!ids.includes(target) && args.deleteScope !== undefined) await pool.store.cancelUnallocatedPreparation(target);
+      if (!ids.includes(target) && args.deleteScope !== undefined && pool.store.hasArchiveData(target)) await pool.purgeDormantArchive(target);
+      else if (!ids.includes(target) && args.deleteScope !== undefined) await pool.store.cancelUnallocatedPreparation(target);
       else {
         if (!ids.includes(target)) throw new Error('unknown caller scope');
         await pool.remove(target, args.deleteScope !== undefined);
@@ -127,7 +136,11 @@ export async function runCallerState(args: {
           config: configPath,
           backend: kind,
           ...(args.validate ? { validated: true } : {}),
+          retainedScopes: (await pool.store.scopes()).length,
+          maxScopes: options.maxScopes,
           namespace: pool.store.namespace,
+          archives: pool.store.archives().filter(a => args.inspectPrincipal === undefined || a.principalId === args.inspectPrincipal)
+            .map(({ id, bytes, expires }) => ({ id, bytes, expiresAt: new Date(expires).toISOString() })),
           ...(setup ? { setup } : {}),
           preparations: args.inspectPrincipal === undefined ? await pool.store.preparations() : selectedPreparation ? [{ id: scopeDigest(config.agent_id, args.inspectPrincipal), ...selectedPreparation }] : [],
           scopes: await Promise.all((args.inspectPrincipal !== undefined ? selected ? [selected] : [] : await pool.store.records()).map(async (record) => ({

@@ -7,7 +7,7 @@ public agent identity and bridge connection. A new `contextId` from the same
 principal uses the same container and workspace, with a separate conversation.
 
 This is opt-in. OpenClaw, unsupported delegation profiles, OpenAI compatibility, caller tools,
-general MCP integration and automatic idle reclamation are not supported in
+and general MCP integration are not supported in
 this mode. Claude supports opt-in outgoing file delivery through the bridge-owned
 `send_file` helper described below; Codex supports the same opt-in file delivery. The two execution modes are `host` (default) and
 `container` (dedicated per caller); shared-container execution is no longer
@@ -233,7 +233,7 @@ reset. Generation-scoped server cancellation may suppress terminal
 frames according to the existing replay protocol.
 
 Workspace and backend conversation **files** survive container stop/recreation
-and daemon restart. The scope-to-conversation binding is currently in memory:
+and daemon restart. Outside an automatic archive restore, the active binding is in memory:
 a daemon restart starts a fresh conversation and emits
 `metadata["vicoop.runtime"].conversationReset = true` with
 `workspaceRestored = true`. It does not claim to resume old conversations.
@@ -308,7 +308,7 @@ Shorter timeouts reclaim runtime memory and processes sooner, at the cost of
 more container/worker startup latency and more frequent conversation resets.
 This does not reclaim disk space or admit additional retained callers:
 `maxScopes` still counts stopped scopes, and storage reservations remain charged.
-There is no LRU eviction or automatic scope deletion.
+Deleting idle scopes requires a separate [retention policy](#caller-data-retention).
 
 Lifecycle logs use `Caller runtime lifecycle:` and an opaque scope digest,
 without principal IDs, prompts, credentials or backend error text. Offline
@@ -361,8 +361,7 @@ host memory savings, and the replies used the synthetic protocols above.
 
 ## Capacity and storage limits
 
-Scope count includes retained stopped scopes; it does not automatically evict
-users. Queue length, conversations per scope, task duration, container CPU,
+Scope count includes retained stopped scopes. Automatic deletion is disabled by default. Queue length, conversations per scope, task duration, container CPU,
 memory and PIDs are bounded. Full-capacity requests fail explicitly.
 
 Normal `container init` enables fixed ext4 storage: `storageMiB` is the total
@@ -377,9 +376,183 @@ remain open. Intermediate development configs without `fixedImageStorage` still
 use monitored volumes; retained ordinary-volume scopes cannot be adopted by init.
 No migration of that unpublished format is provided.
 
+## Caller data retention
+
+`container list` and `container remove SCOPE` work while the daemon is running.
+They use a host-user-only Unix socket for this agent, backend and state
+directory. Listing returns JSON with `retainedScopes`, `maxScopes`, and
+`scopes[].lastUsedAt` (UTC). The daemon warns at 80% capacity (rounded up)
+and at full capacity. Existing callers can still run when all slots are taken.
+
+Both automatic policies are off by default. For example, the following
+`caller_runtime` setting enables expiration after 14 days and allows a new
+caller at capacity to evict a caller last used at least three days ago.
+
+```json
+"retention": {
+  "expireAfterMs": 1209600000,
+  "evictWhenFull": true,
+  "minIdleMs": 259200000
+}
+```
+
+- Omit `expireAfterMs` to disable expiration. A positive integer enables a
+  periodic check, at most one minute apart while the daemon is available.
+  Eligible scopes expire once their most recent request is that old.
+- `evictWhenFull` defaults to `false`. When enabled, admission at capacity
+  selects the least recently used eligible scope. `minIdleMs` applies to this
+  selection and defaults to 24 hours. Zero allows immediate reuse of idle
+  capacity. If no eligible slot can be reclaimed, the request fails with
+  `runtime_capacity`.
+- A validated request refreshes an existing caller's activity time. Older
+  scopes without timestamps get a fresh interval when the upgraded daemon
+  first starts. Offline listing can show `null` before that first start.
+- Online operator removal bypasses the age threshold. Running and queued
+  requests, native approval waits, unacknowledged file delivery, incomplete
+  setup/allocation/context initialization and uncertain cleanup protect a scope.
+  File delivery is held from frame emission until the bridge confirms that each file was stored, including managed uploads and reconnect replay.
+  A transport ACK alone does not release this hold. Older servers cannot
+  issue storage receipts. Upgrade the server before using file delivery with
+  retention. An unconfirmed delivery
+  survives restart and is shown as `unconfirmedFiles`. A lost acknowledgement
+  can keep the slot occupied even if the recipient received the file.
+- With archiving disabled, each removal permanently deletes the caller container and networks, its private
+  workspace and session volumes, **all** context workspaces and session files,
+  the fixed backing image/reservation, preparation state and caller identity
+  record. Other scopes, the shared pool, shared volumes and host binds remain.
+  Make an offline backup before enabling a policy if these files must be kept.
+  Idle stop, restart and `container recreate` preserve caller files.
+- The client journals the removal and charges the slot until cleanup is confirmed.
+  Startup finishes interrupted removals, including after an automatic policy
+  is turned off. Inspect ownership or storage errors before retrying. The
+  removal log includes the opaque scope digest and reason (`operator`, `expired`
+  or `capacity`). An opaque reset marker survives deletion. The caller's next
+  successful workspace acquisition reports `workspaceReset: true`,
+  `workspaceRestored: false` and `conversationReset: true` in `vicoop.runtime`.
+  The notice stays pending until the bridge confirms storage of that notice.
+  A repeated notice identifies the earlier deletion. Its `conversationReset`
+  field describes the current turn. If a later archive restore occurs first,
+  the notice reports both lifecycle events with one new receipt.
+- Starting this daemon upgrades the state manifest to version 9 so older
+  binaries cannot ignore activity, delivery holds or unfinished removals.
+  Preserve an offline backup before upgrading if a binary rollback is needed.
+
+### Local archives for returning callers
+
+On a Claude or Codex fixed-image installation, rebuild the pinned storage
+helper once with `vicoop-client container init claude --rebuild` (substitute
+`codex` for Codex and use the installation's original config). Configure
+the following `retention` object under `backends.<kind>.caller_runtime`.
+
+```json
+{
+  "expireAfterMs": 1209600000,
+  "evictWhenFull": true,
+  "minIdleMs": 259200000,
+  "archive": {
+    "enabled": true,
+    "expireAfterMs": 2592000000,
+    "maxStorageMiB": 10240
+  }
+}
+```
+
+This example reclaims scopes after 14 idle days or, at capacity, after at
+least three idle days. Archives are opt-in. Each successful backup starts its
+own 30-day retention clock. The default archive budget is 10 GiB **per
+state directory**, separate from the live pool budget. Both archive limits
+accept positive integers. Each uncompressed snapshot uses the full
+`storageMiB` even for a nearly empty workspace. Allow room for the next
+victim when another caller needs a slot to restore. An unexpired archive
+is never displaced to satisfy this budget.
+
+The daemon checks quota and available disk space before stopping any worker.
+A capacity rejection leaves running conversations available. The daemon
+then settles the caller's workers, stops its containers, detaches
+the idle ext4 image, checks its filesystem and copies the entire image.
+This includes the private workspace, all context workspaces and their
+session directories. Shared mounts and container tmpfs are excluded.
+The helper and the daemon verify the image against the source checksum
+before the daemon commits the archive reference and removal intent together.
+A failed backup, exhausted quota, full disk or unconfirmed cleanup keeps
+the original slot charged. A failure after the worker stops can reset that
+caller's in-memory conversation. The daemon stops that eviction pass after a
+copy failure. Once removal has committed, startup verifies
+the archive again before finishing an interrupted removal.
+
+Files live at `<stateDirectory>/archives/<generation>.img` on the local
+Docker host. The directory is mode 0700 and files are mode 0600. The
+helper sees one bind-mounted file per operation. Keep the state directory
+on private storage outside Docker's pool and outside any shared mount.
+Docker Desktop or a local VM must share that path at the same absolute
+location. Remote Docker endpoints and legacy two-volume layouts are
+unsupported. Images contain raw filesystem data, including unused blocks.
+Use encrypted local storage where required.
+
+On return the daemon checks the authenticated scope, principal, agent,
+backend, pool, image size and context layout. Ordinary admission, setup,
+queue and Docker capacity limits still apply. The helper verifies and
+copies the image into a charged allocation. SQLite switches authority back
+to live storage before execution. An interrupted restore pins its archive
+past its original expiry while a reservation exists. Failed verification
+blocks execution.
+
+With archiving enabled, the private daemon SQLite catalog records the last
+successful native session for each authenticated caller, backend and context.
+The daemon saves these bindings with the verified image generation. After an
+idle expiry or capacity eviction, the first returning request uses Claude
+`--resume` or Codex `thread/resume`, including after a daemon restart.
+The archive lifetime covers time spent dormant. Normal in-memory session
+expiration still applies between warm requests. Codex checks the composed
+instructions and tool configuration before resuming. The CLI transcript and
+catalog are both required. Back up the catalog with the images.
+
+The restore notice reports `archiveRestored: true`. `workspaceRestored`
+describes the requested workspace and `conversationReset` describes the
+current turn. A successful native resume reports `conversationReset: false`.
+Legacy archives, incompatible bindings and confirmed missing sessions keep
+the recovered files and start a new conversation with `conversationReset: true`.
+An inconclusive native handshake fails the request and reports
+`conversationPending: true`. The next request can retry. The daemon only
+retries the current prompt when the backend explicitly rejected the session
+before executing a turn. Each known context has its own restore receipt.
+The bridge persists the notice for blocking and streaming requests. If a
+native resume succeeds but the model turn fails, the next request can
+resume the same session, even after the bridge stored the earlier notice
+and the daemon restarted.
+
+To exercise live model recall with a disposable pool, set
+`VICOOP_ARCHIVE_LIVE_KIND` to `claude` or `codex` and
+`VICOOP_ARCHIVE_LIVE_IMAGE` to a local caller image containing the native CLIs.
+With normal host provider authentication and Docker available, run
+`pnpm --filter @vicoop-bridge/client exec tsx --test src/caller-storage-init.integration.test.ts`.
+The test creates a private temporary state directory and uses real provider requests.
+
+`container list` includes archived scope IDs, byte counts and expiry.
+Dormant archives expire during daemon maintenance or admission. The next
+request then receives the ordinary workspace-reset notice. `container remove
+SCOPE` permanently purges that caller, including a dormant archive. Online
+removal still requires an idle scope. To stop making new backups while old
+archives remain, disable automatic eviction and idle expiration and keep
+`archive.enabled` set until those archives are restored, purged or expired.
+Startup finishes an interrupted dormant purge and logs its operator removal
+before releasing the journal entry. A crash at that boundary can repeat the log.
+
+For recovery, stop the daemon and preserve the **entire** state directory
+(SQLite catalog, manifest and generation files) together with the original
+Docker pool. Restore a missing or corrupt generation from an independent
+backup at its recorded location with private permissions, restore compatible
+configuration, free disk space if necessary, then restart and retry. The
+daemon collects retired and interrupted staging files from its journal.
+Unknown files are never adopted and count against the archive budget.
+Starting the daemon with archiving enabled upgrades the manifest to version 11. A binary
+rollback requires a compatible offline snapshot. Local archives share the
+host's failure domain and expire by design.
+
 ## Offline administration
 
-Stop the daemon first. Administration takes the same exclusive ownership lock
+Stop the daemon for inspect, setup, prepare, recover, validate and recreate.
+When the daemon is stopped, list and remove also work offline. Administration takes the same exclusive ownership lock
 and refuses to operate while a live owner or running managed container exists.
 Stopped containers can be recreated or deleted after changing CPU, memory, PID
 or scope-count limits. Ownership checks still apply. Offline cleanup can remove an owned, stopped
@@ -1032,8 +1205,8 @@ reservation is made for each context. A full shared filesystem can affect all
 contexts of that caller. This is not per-context disk quota or transactional
 rollback; partial writes survive failures. Legacy monitored-volume storage is
 rejected for concurrency because it cannot provide this enforced aggregate bound.
-Context files are retained until explicit caller data removal. There is no
-automatic context eviction or background data deletion.
+Context files live until the whole caller scope is removed by an operator or an
+opt-in retention policy. Individual contexts are never automatically evicted.
 
 CPU, memory, PIDs and tmpfs limits apply **per execution container**. Budget host
 resources for up to `global` containers, plus bounded allocation/storage helpers
@@ -1045,8 +1218,8 @@ mappings remain retained until failure, daemon restart or backend session expiry
 In-memory conversation mappings are retained within `maxContexts`; successful
 follow-ups resume the same Claude session or Codex thread from persistent files.
 Daemon restart resets conversation mappings and reports `conversationReset`,
-while preserving workspace/session files. This mode does not claim cross-restart
-conversation restoration. The legacy caller container used for initial allocation
+while preserving workspace/session files. Automatic archive restoration can resume a conversation across daemon restarts
+using the checkpoint saved with its archive generation. The legacy caller container used for initial allocation
 and offline environment preparation remains retained and stopped.
 
 Cancellation, backend failure or uncertain execution cleanup closes only the

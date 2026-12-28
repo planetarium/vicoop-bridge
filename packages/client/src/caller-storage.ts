@@ -41,10 +41,10 @@ export class CallerStorage {
   private key(id: string) {
     return createHash('sha256').update(`${this.store.namespace}:${id}`).digest('hex');
   }
-  async reserve(id: string) {
+  async reserve(id: string, uuid = randomUUID() as string) {
     const policy = this.options.fixedImageStorage!;
     await this.store.recordFixedStorage(id, JSON.stringify({
-      uuid: randomUUID(), key: this.key(id), pool: policy.poolVolume,
+      uuid, key: this.key(id), pool: policy.poolVolume,
       size: this.options.storageMiB * 1048576,
     }));
   }
@@ -56,6 +56,9 @@ export class CallerStorage {
     if (volume.Name !== policy.poolVolume || volume.Driver !== 'local' ||
         Object.keys(volume.Options ?? {}).length || volume.Labels?.['vicoop.component'] !== 'caller-storage-pool')
       throw new Error('storage pool ownership or driver mismatch');
+    if (this.options.retention?.archive?.enabled && typeof volume.Mountpoint === 'string' &&
+        (this.store.directory === volume.Mountpoint || this.store.directory.startsWith(volume.Mountpoint + '/')))
+      throw new Error('caller archive state directory must be outside the fixed storage pool');
     if (policy.capacityMiB < this.options.storageMiB) throw new Error('storage pool capacity is smaller than a scope');
   }
   async device(id: string) { return `/dev/disk/by-uuid/${(await this.record(id)).uuid}`; }
@@ -131,7 +134,8 @@ export class CallerStorage {
       } finally { await this.cleanup(id); }
     } finally { this.active.delete(id); }
   }
-  async manage(action: 'create' | 'probe' | 'attach' | 'check' | 'delete', id: string, signal?: AbortSignal) {
+  async manage(action: 'create' | 'probe' | 'attach' | 'check' | 'delete' | 'backup' | 'restore',
+    id: string, signal?: AbortSignal, archive?: { path: string; digest?: string }) {
     const policy = this.options.fixedImageStorage!;
     const record = await this.record(id);
     if (await this.store.storageHelper(id)) throw new CallerStorageHelperUnconfirmedError();
@@ -148,8 +152,10 @@ export class CallerStorage {
           '--tmpfs', '/mnt:rw,nosuid,nodev', '--tmpfs', '/tmp:rw,nosuid,nodev',
           '--mount', 'type=bind,src=/dev,dst=/dev',
           '--mount', `type=volume,src=${policy.poolVolume},dst=/pool`,
+          ...(archive ? ['--mount', `type=bind,src=${archive.path},dst=/archive.img${action === 'restore' ? ',readonly' : ''}`] : []),
           policy.image, action, record.key, record.uuid, String(record.size),
-          String(policy.capacityMiB * 1048576), String(policy.reserveMiB * 1048576)],
+          String(policy.capacityMiB * 1048576), String(policy.reserveMiB * 1048576),
+          ...(archive?.digest ? [archive.digest] : [])],
         { signal, timeoutMs: 30_000 });
         if (created.exitCode !== 0) throw new Error(`cannot create caller storage helper: ${created.stderr.trim()}`);
         const containerId = created.stdout.trim();
@@ -158,6 +164,8 @@ export class CallerStorage {
         const result = await this.run(['start', '--attach', containerId], { signal, timeoutMs: 300_000 });
         if (result.exitCode !== 0) throw new Error(`caller storage ${action} failed: ${result.stderr.trim()}`);
         signal?.throwIfAborted();
+        if (action === 'backup') return z.object({ uuid: z.literal(record.uuid), bytes: z.literal(record.size),
+          digest: z.string().regex(/^[a-f0-9]{64}$/) }).parse(JSON.parse(result.stdout)).digest;
       } finally {
         // Persisted intent survives process death. Do not clear it unless Docker
         // confirms removal; stop/close/startup retry the same reconciliation.

@@ -9,7 +9,11 @@ fs.mkdirSync(home,{recursive:true});
 function execute(session,resumed,prompt) {
  const path=home+'/'+session;
  if(resumed && !fs.existsSync(path))throw Error('conversation missing');
- fs.writeFileSync(path,session);
+ const label = prompt.match(/memorize (CODE-[a-f0-9-]+)/)?.[1];
+ if(label) fs.writeFileSync(path,label);
+ if(prompt.includes('recall the earlier code')) return fs.existsSync(path) ? fs.readFileSync(path,'utf8') : 'EMPTY';
+ if(!fs.existsSync(path)) fs.writeFileSync(path,session);
+ if(label) return 'SAVED';
  const turn=fs.existsSync('/workspace/counter')?Number(fs.readFileSync('/workspace/counter','utf8'))+1:1;
  fs.writeFileSync('/workspace/counter',String(turn));
  if(prompt.includes('hold-task')) {
@@ -68,8 +72,19 @@ process.stdin.on('data',chunk=>{
    const file=args[args.indexOf('--append-system-prompt-file')+1];
    if(!file || !fs.readFileSync(file).length)throw Error('prompt not staged');
    resumed=args.includes('--resume');session=args[args.indexOf(resumed?'--resume':'--session-id')+1];
-   const result=execute(session,resumed,line);
+   if(resumed && !fs.existsSync(home+'/'+session)) {
+     send({type:'result',subtype:'error_during_execution',is_error:true,num_turns:0,session_id:session,
+       errors:['No conversation found with session ID: '+session]});
+     process.exitCode=1;process.stdin.destroy();continue;
+   }
+   if(line.includes('simulate silent startup')) { process.stdin.destroy();continue; }
    send({type:'system',subtype:'init',session_id:session});
+   if(line.includes('simulate transient model failure')) {
+     if(line.includes('lose transcript')) fs.unlinkSync(home+'/'+session);
+     send({type:'result',subtype:'error_during_execution',is_error:true,result:'fixture temporary failure'});
+     process.exitCode=1;process.stdin.destroy();continue;
+   }
+   const result=execute(session,resumed,line);
    deliver(result,line,result=>{send({type:'result',subtype:'success',result});process.stdin.destroy();});
    continue;
   }
@@ -79,13 +94,23 @@ process.stdin.on('data',chunk=>{
    case 'account/login/start':if(m.params.apiKey==='fixture-host-secret')throw Error('provider secret copied');reply({});break;
    case 'model/list':reply({data:[]});break;
    case 'thread/start':session=randomUUID();resumed=false;reply({thread:{id:session}});break;
-   case 'thread/resume':session=m.params.threadId;resumed=true;reply({thread:{id:session}});break;
+   case 'thread/resume':
+    session=m.params.threadId;
+    if(!fs.existsSync(home+'/'+session))send({id:m.id,error:{code:-32600,message:'no rollout found for thread id '+session}});
+    else {resumed=true;reply({thread:{id:session}});}
+    break;
    case 'thread/inject_items':reply({});break;
    case 'turn/start': {
     for(const item of m.params.input??[]) if(item.type==='localImage') {
      if(!item.path.startsWith('/tmp/vicoop-input-') || fs.readFileSync(item.path)[0]!==137)throw Error('input routed to wrong container');
     }
     const turnId=randomUUID();reply({turn:{id:turnId,status:'inProgress'}});
+    if(JSON.stringify(m.params).includes('simulate transient model failure')) {
+      if(JSON.stringify(m.params).includes('lose transcript')) fs.unlinkSync(home+'/'+session);
+      setTimeout(()=>send({method:'turn/completed',params:{threadId:session,turn:{id:turnId,status:'failed',
+        error:{message:'fixture temporary failure'},items:[]}}}),10);
+      break;
+    }
     const result=execute(session,resumed,JSON.stringify(m.params));
     deliver(result,JSON.stringify(m.params),result=>setTimeout(()=>{send({method:'item/agentMessage/delta',params:{itemId:'message',delta:result,turnId}});send({method:'turn/completed',params:{threadId:session,turn:{id:turnId,status:'completed',items:[]}}});},10));
     break;

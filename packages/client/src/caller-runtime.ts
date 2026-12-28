@@ -197,7 +197,7 @@ export async function createCallerRuntime(args: {
         },
         backend: fileDelivery ? {
           ...worker,
-          async handle(task, emit, signal) {
+          async handle(task, emit, signal, conversation) {
             if (taskFiles || propose) throw new Error('Concurrent file delivery within one caller scope');
             const files = config.fileDelivery ? createCallerFileDelivery(containerId(), task.taskId, emit, signal,
               config.fileDelivery, runDockerCommand, () => broker.close()) : undefined;
@@ -205,7 +205,7 @@ export async function createCallerRuntime(args: {
               ? (config.operations ?? []).filter(name => task.operationNames?.includes(name)) : [];
             propose = operationNames.length ? proposalEmitter(operationNames, task.taskId, emit, signal) : undefined;
             taskFiles = files;
-            try { await worker.handle(task, emit, signal); } finally {
+            try { await worker.handle(task, emit, signal, conversation); } finally {
               // Broker exit aborts active reads. Drain their rejection handlers
               // before scope cleanup decides whether this worker is reusable.
               await files?.settle();
@@ -236,5 +236,7 @@ export async function createCallerRuntime(args: {
   );
   backend.remoteApprovals = args.kind === 'claude' ? args.claude?.remoteApprovals === true : args.codex?.approvalDecision === 'remote';
   await backend.initialize();
+  try { await backend.startAdministration(); }
+  catch (error) { await backend.close(); throw error; }
   return backend;
 }

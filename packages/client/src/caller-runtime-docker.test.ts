@@ -546,3 +546,49 @@ test('parallel allocation holds the scope closed when a mutated base runtime can
   await assert.rejects(acquire(), /shared caller allocation cleanup unconfirmed/);
   assert.equal(stops, 1);
 });
+
+test('an interrupted volume removal stays charged until restart confirms every resource absent', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'caller-removal-journal-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const options = CallerRuntimeConfig.parse({ image: `sha256:${'a'.repeat(64)}`, stateDirectory: directory });
+  const store = new CallerRuntimeStore(directory, 'agent');
+  const id = scopeDigest('agent', 'victim'), other = scopeDigest('agent', 'survivor');
+  await store.lock();
+  for (const key of [id, other]) await store.reserve(key, 'claude');
+  await store.unlock();
+  const volumes = new Set<string>();
+  let block = true;
+  const run: AsyncDockerRun = async ([command, action, name]) => {
+    if (command === 'image') return { exitCode: 0, stdout: '[{"Config":{}}]', stderr: '' };
+    if (command === 'ps') return { exitCode: 0, stdout: '', stderr: '' };
+    if (command === 'volume' && volumes.has(name)) {
+      assert.ok(name.includes(id), 'cleanup must never inspect or remove the other volume');
+      if (action === 'inspect') return { exitCode: 0, stdout: JSON.stringify([{ Driver: 'local', Options: {},
+        Labels: { 'vicoop.component': 'caller-runtime', 'vicoop.scope': id, 'vicoop.kind': 'claude', 'vicoop.caller-namespace': store.namespace } }]), stderr: '' };
+      assert.equal(action, 'rm');
+      // Simulate a reported success with a resource still present.
+      if (!block || !name.endsWith('-sessions')) volumes.delete(name);
+      return { exitCode: 0, stdout: '', stderr: '' };
+    }
+    assert.ok(['volume','network','container'].includes(command));
+    return { exitCode: 1, stdout: '', stderr: 'No such ' + command };
+  };
+  const first = new DockerCallerRuntimePool('claude', options, 'agent', run);
+  await first.initialize(false);
+  for (const [key, suffix] of [[id, 'workspace'], [id, 'sessions'], [other, 'workspace']])
+    volumes.add(first.name(key) + '-' + suffix);
+  await assert.rejects(first.remove(id, true), /unconfirmed/);
+  assert.equal(first.store.removal(id), 'operator');
+  assert.equal((await first.store.scopes()).length, 2);
+  await first.close();
+  const stillBlocked = new DockerCallerRuntimePool('claude', options, 'agent', run);
+  assert.deepEqual((await stillBlocked.initialize()).sort(), [id, other].sort());
+  assert.equal(stillBlocked.store.removal(id), 'operator');
+  await stillBlocked.close();
+  block = false;
+  const restarted = new DockerCallerRuntimePool('claude', options, 'agent', run);
+  assert.deepEqual(await restarted.initialize(), [other]);
+  assert.deepEqual([...volumes], [restarted.name(other) + '-workspace']);
+  assert.equal(restarted.store.workspaceReset(id), true);
+  await restarted.close();
+});

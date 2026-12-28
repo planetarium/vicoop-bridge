@@ -38,6 +38,7 @@ import { INPUT_FILE_MAX_BYTES, INPUT_IMAGE_MIME, decodedBase64Size, fetchUriToBy
 import { createTimingRecorder } from './timing.js';
 import {
   AppServerRpcClient,
+  AppServerRpcError,
   DYNAMIC_TOOL_CALL_METHOD,
   defaultAppServerSpawn,
   TRANSPORT_CLOSED,
@@ -1243,6 +1244,7 @@ export function createCodexBackend(
 
   return {
     name: 'codex',
+    nativeConversation: true,
     remoteApprovals: approvalDecision === 'remote',
 
     // Advertise the underlying model(s) on the openai-compat/v1 extension's
@@ -1363,7 +1365,7 @@ export function createCodexBackend(
       for (const c of liveClients) c.kill('SIGTERM');
     },
 
-    async handle(task, rawEmit, signal) {
+    async handle(task, rawEmit, signal, conversation) {
       let lastEmitAt = now();
       const recorder = createTimingRecorder({
         logger,
@@ -1645,7 +1647,10 @@ export function createCodexBackend(
           const instructionsKey = createHash('sha256')
             .update(JSON.stringify([systemPrompt ?? '', hostTools]))
             .digest('hex');
-          const stored = sessionReuseEligible ? sessions.get(task.contextId) : undefined;
+          const identity = createHash('sha256').update(JSON.stringify([callerKey, instructionsKey])).digest('hex');
+          const archived = sessionReuseEligible && conversation?.restored?.identity === identity ? conversation.restored : undefined;
+          const stored = archived ? { threadId: archived.nativeId, callerKey, instructionsKey, lastUsedAt: tNow } :
+            sessionReuseEligible ? sessions.get(task.contextId) : undefined;
           const existing = stored?.callerKey === callerKey && stored.instructionsKey === instructionsKey ? stored : undefined;
           let writeId = 0;
           if (sessionReuseEligible) {
@@ -1660,11 +1665,11 @@ export function createCodexBackend(
               });
             }
           }
-          const isResume = existing !== undefined;
+          let isResume = existing !== undefined;
           let observedThreadId: string | null = null;
 
           const rollbackResumeRefresh = (): void => {
-            if (!isResume || !sessionReuseEligible) return;
+            if (!isResume || !existing || !sessionReuseEligible) return;
             const cur = sessions.get(task.contextId);
             if (cur?.threadId === existing.threadId && cur.writeId === writeId) {
               sessions.set(task.contextId, {
@@ -1801,13 +1806,13 @@ export function createCodexBackend(
           // keep their normal codex environment.
           const sendEmptyEnvironments = callerToolDispatchActive(envelopeTools, envelopeToolChoice);
 
-          let threadId: string;
+          let threadId!: string;
           // The model codex resolved for the thread, for the #207 log line.
           // `envelope.model` is often absent or dropped by the gate above, and
           // the operator's config.toml default is otherwise invisible here.
           let threadModel: string | null = null;
           try {
-            if (isResume) {
+            if (existing) {
               const resumeResult = await client.request<{ thread: { id: string }; model?: unknown }>(
                 'thread/resume',
                 {
@@ -1817,10 +1822,24 @@ export function createCodexBackend(
                   ...(approvalDecision === 'remote' ? { approvalPolicy: 'untrusted' } : {}),
                   ...(threadConfig ? { config: threadConfig } : {}),
                 },
-              );
-              threadId = resumeResult.thread.id;
-              if (typeof resumeResult.model === 'string') threadModel = resumeResult.model;
-            } else {
+              ).catch(error => {
+                if (!archived || !(error instanceof AppServerRpcError) || error.code !== -32600 ||
+                    error.message !== 'no rollout found for thread id ' + archived.nativeId) throw error;
+                // No turn/start has been sent. A transport or arbitrary RPC error
+                // is never evidence that the session is gone.
+                sessions.delete(task.contextId);
+                isResume = false;
+                return undefined;
+              });
+              if (resumeResult) {
+                if (resumeResult.thread.id !== existing.threadId) throw new Error('Unexpected resumed thread identity');
+                threadId = resumeResult.thread.id;
+                if (typeof resumeResult.model === 'string') threadModel = resumeResult.model;
+              }
+            }
+            if (!isResume) {
+              conversation?.clear();
+              signal.throwIfAborted();
               const startResult = await client.request<{ thread: { id: string }; model?: unknown }>(
                 'thread/start',
                 {
@@ -1850,6 +1869,7 @@ export function createCodexBackend(
                 });
               }
             }
+            conversation?.selected(isResume);
             if (approvalDecision === 'remote') {
               approvalThreadId = threadId;
               approvalHandlers.set(threadId, { request: requestApproval, signal: turnLifetime.signal });
@@ -1889,7 +1909,7 @@ export function createCodexBackend(
               taskId: task.taskId,
               error: normalizeTaskFailError({
                 code: isResume ? 'thread_resume_failed' : 'thread_start_failed',
-                message: errorMessage(err),
+                message: archived ? errorMessage(err).replaceAll(archived.nativeId, '[session]') : errorMessage(err),
               }),
             });
             return;
@@ -2540,7 +2560,8 @@ export function createCodexBackend(
           }
 
           // Refresh the resumed binding on success so TTL extends.
-          if (isResume && sessionReuseEligible) {
+          if (sessionReuseEligible) conversation?.save({ nativeId: threadId, identity });
+          if (existing && isResume && sessionReuseEligible) {
             const cur = sessions.get(task.contextId);
             if (cur?.threadId === existing.threadId && cur.writeId === writeId) {
               sessions.set(task.contextId, {

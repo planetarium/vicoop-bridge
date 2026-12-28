@@ -11,7 +11,7 @@ export function createCodexExecutionBackend(opts:CodexBackendOptions):Backend {
   let probe:ReturnType<typeof createCodexBackend>|undefined;
   const create=()=>createCodexBackend({...opts,supportedModelIds:capabilities.openaiCompatModels?.map(m=>m.id)});
   return {
-    name:'codex',
+    name:'codex', nativeConversation:true,
     remoteApprovals: opts.approvalDecision === 'remote',
     async resolveCapabilities() {
       if(stopped) throw new Error('Codex execution backend is stopped');
@@ -20,7 +20,7 @@ export function createCodexExecutionBackend(opts:CodexBackendOptions):Backend {
       finally {await probe.close();probe=undefined;}
     },
     stop(){stopped=true;probe?.stop?.();for(const w of workers.values()) w.backend.stop?.();},
-    async handle(task,emit,signal) {
+    async handle(task,emit,signal,conversation) {
       if(stopped) throw new Error('Codex execution backend is stopped');
       const now=Date.now();
       for(const [id,w] of workers) if(w.pending===0 && now-w.used>(opts.sessionTtlMs ?? 3600000)) workers.delete(id);
@@ -50,7 +50,7 @@ export function createCodexExecutionBackend(opts:CodexBackendOptions):Backend {
         signal.addEventListener('abort',cancel);
         await worker.backend.handle(task,frame=>{
           if(frame.type==='task.complete'||frame.type==='task.fail') terminal.push(frame);else emit(frame);
-        },signal);
+        },signal,conversation);
       } finally {
         signal.removeEventListener('abort',cancel);
         try {

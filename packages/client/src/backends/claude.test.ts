@@ -7024,3 +7024,43 @@ test('send_file capability is redacted from debug argv and spawn failure message
   assert.ok(!JSON.stringify(frames).includes(token));
   assert.equal(frames.at(-1)?.type, 'task.fail');
 });
+
+test('a failed archived Claude resume never replays a turn after a model event or an ambiguous failure', async () => {
+  const { createHash, randomUUID } = await import('node:crypto');
+  const nativeId = randomUUID();
+  const restored = { nativeId, identity: createHash('sha256').update('').digest('hex') };
+  for (const ambiguous of [true, false]) {
+    let spawns = 0;
+    const fake = makeFakeSpawn(child => setImmediate(() => {
+      spawns++;
+      assert.ok(child.args.includes('--resume'));
+      if (ambiguous) child.emitStderr('transient I/O failure');
+      else {
+        child.emitStdout(JSON.stringify({ type: 'assistant', message: { content: [{type: 'text', text: 'action performed'}] } }) + '\n');
+        child.emitStdout(JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true,
+          session_id: nativeId, num_turns: 0, errors: ['No conversation found with session ID: ' + nativeId] }) + '\n');
+      }
+      child.finish(1);
+    }));
+    const result = collect();
+    await createClaudeBackend({ spawn: fake.spawn }).handle(assign('one action'), result.emit, NEVER,
+      { restored, selected() { assert.fail(); }, clear() { assert.fail(); }, save() { assert.fail(); } });
+    assert.equal(spawns, 1);
+    assert.equal(result.frames.at(-1)?.type, 'task.fail');
+    assert.ok(!JSON.stringify(result.frames).includes(nativeId));
+  }
+});
+
+test('an empty successful subprocess exit cannot acknowledge either native session choice', async () => {
+  const { createHash, randomUUID } = await import('node:crypto');
+  const restored = { nativeId: randomUUID(), identity: createHash('sha256').update('').digest('hex') };
+  const fake = makeFakeSpawn(child => setImmediate(() => child.finish(0)));
+  for (const binding of [undefined, restored]) {
+    const result = collect();
+    await createClaudeBackend({spawn: fake.spawn}).handle(assign('follow-up'), result.emit, NEVER, {
+      restored: binding, clear() { assert.equal(binding, undefined); }, save() { assert.fail(); }, selected() { assert.fail(); },
+    });
+    assert.equal(result.frames.find(f => f.type === 'task.fail')?.error.code, 'session_unconfirmed');
+    assert.ok(!result.frames.some(f => f.type === 'task.complete'));
+  }
+});

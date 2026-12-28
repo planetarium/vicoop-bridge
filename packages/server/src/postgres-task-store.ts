@@ -24,7 +24,7 @@ import type { Sql, SqlExecutor } from './db.js';
 import { PUBLIC_TASK_PROFILE, type TaskListAccess } from './task-access.js';
 import { logEvent, truncate } from './log.js';
 import { IDENTITY_VC_PRESENTED_METADATA_KEY } from './identity-vc/types.js';
-import { executionMarker, executionWriter, withExecutionMarker, type ExecutionMark } from './execution-marker.js';
+import { dispatchMetadata, executionMarker, executionWriter, withExecutionMarker, type ExecutionMark } from './execution-marker.js';
 
 const MAX_CONTEXT_TASKS = 10;
 
@@ -530,7 +530,7 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
   //     nonblocking send, the final task of a blocking one) — except inside a
   //     streaming request, where the SDK writes once per event and reads only
   //     `status` off the result (see artifact-read-scope.ts).
-  async updateTask(taskId: string, update: TaskUpdate, options?: { readBack?: boolean }): Promise<Task> {
+  async updateTask(taskId: string, update: TaskUpdate, options?: { readBack?: boolean; requireCommit?: boolean }): Promise<Task> {
     const readBack = options?.readBack;
     // read-modify-write must be serialized per task row. Two concurrent
     // updateTask calls for the same taskId (e.g. executeStream's terminal
@@ -643,6 +643,7 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
         writer.persistedArtifactsRevision = Math.max(writer.persistedArtifactsRevision ?? 0, snapshotRevision);
       }
       if (skipped) {
+        if (options?.requireCommit) throw new Error('Caller output was not committed');
         logEvent('task_store_stale_execution_write', {
           taskId, reason: skipped.reason, dispatchId: writer?.dispatchId ?? null,
           executionId: writer?.executionId ?? null, currentDispatchId: skipped.current,
@@ -723,7 +724,7 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
         ...rest,
         ...(executionId === undefined && prior !== undefined ? { artifacts: prior } : {}),
         status: { state: TaskState.WORKING, timestamp: new Date().toISOString() },
-        metadata: withExecutionMarker(locked.task.metadata as Record<string, unknown> | undefined, executionId),
+        metadata: dispatchMetadata(locked.task.metadata, executionId),
       }, sql);
       await sql`UPDATE infra.a2a_tasks SET dispatch_id = ${dispatchId} WHERE task_id = ${taskId}`;
       return undefined;
