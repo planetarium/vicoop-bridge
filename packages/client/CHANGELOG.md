@@ -1,5 +1,12 @@
 # @vicoop-bridge/client
 
+## 0.60.0
+
+### Minor Changes
+
+- 1c64371: List and remove idle caller workspaces online, monitor retained capacity, and optionally expire or evict idle workspaces when admitting new callers.
+  Fixed-image installations can archive automatically reclaimed callers to private local disk and restore their files and resume the matching native Claude session or Codex thread on return, including after a daemon restart.
+
 ## 0.59.0
 
 ### Minor Changes
