@@ -346,7 +346,7 @@ async function exerciseConversation(kind: 'claude' | 'codex', runtime: CallerRun
   const start = () => createCallerRuntime({ kind, agentId, config, codex: { now },
     claude: { now, model: 'haiku', settings: { sandbox: { failIfUnavailable: false } } } });
   let backend = await start();
-  const request = async (principalId: string, contextId: string, text: string) => {
+  const request = async (principalId: string, contextId: string, text: string, expectFailure = false) => {
     const id = scopeDigest(agentId, principalId);
     const frames: UpFrame[] = [];
     const executionId = randomUUID();
@@ -355,7 +355,7 @@ async function exerciseConversation(kind: 'claude' | 'codex', runtime: CallerRun
       caller: { principal: { id: principalId }, attestations: [] }, message: {
         role: 'user', messageId: randomUUID(), parts: [{ kind: 'text', text }] } },
     f => frames.push(f), AbortSignal.timeout(120_000));
-    assert.equal(frames.at(-1)?.type, 'task.complete', JSON.stringify(frames.at(-1)));
+    assert.equal(frames.at(-1)?.type, expectFailure ? 'task.fail' : 'task.complete', JSON.stringify(frames.at(-1)));
     const notice = frames.find(f => f.type === 'task.status' && f.callerOutputId);
     const answer = frames.flatMap(f => f.type === 'task.artifact' && !f.artifact.name?.includes('reasoning')
       ? f.artifact.parts.flatMap(p => p.kind === 'text' ? [p.text] : []) : []).join('');
@@ -379,6 +379,14 @@ async function exerciseConversation(kind: 'claude' | 'codex', runtime: CallerRun
     assert.ok(backend.pool.store.archive(scopeDigest(agentId, 'alice')));
     await backend.close();
     backend = await start();
+    if (!live) {
+      const failed = await request('alice', 'same', 'simulate transient model failure', true);
+      assert.deepEqual(failed.notice?.metadata?.['vicoop.runtime'],
+        { archiveRestored: true, workspaceRestored: true, conversationReset: false });
+      backend.confirmStoredOutput(failed.id, failed.executionId, failed.notice!.callerOutputId!);
+      await backend.close();
+      backend = await start();
+    }
     const restored = await request('alice', 'same', recall);
     assert.ok(restored.answer.includes(alice) && !restored.answer.includes(bob), 'restored follow-up must recall only Alice’s code');
     assert.deepEqual(restored.notice?.metadata?.['vicoop.runtime'],
@@ -400,6 +408,13 @@ async function exerciseConversation(kind: 'claude' | 'codex', runtime: CallerRun
       backend.confirmStoredOutput(fresh.id, restored.executionId, restored.notice!.callerOutputId!);
       assert.ok(backend.pool.store.restoreReceipt(fresh.id), 'stale receipt cannot consume the next generation');
       await backend.removeIdle(fresh.id);
+      if (kind === 'claude') {
+        const silent = await request('alice', 'same', 'simulate silent startup', true);
+        assert.deepEqual(silent.notice?.metadata?.['vicoop.runtime'],
+          { workspaceReset: true, workspaceRestored: false, conversationPending: true });
+        backend.confirmStoredOutput(silent.id, silent.executionId, silent.notice!.callerOutputId!);
+        assert.ok(backend.pool.store.workspaceReset(silent.id), 'pending status cannot acknowledge a fresh conversation');
+      }
       const reset = await request('alice', 'same', remember(sibling));
       assert.deepEqual(reset.notice?.metadata?.['vicoop.runtime'],
         { workspaceReset: true, workspaceRestored: false, conversationReset: true });

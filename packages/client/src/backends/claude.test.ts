@@ -7051,14 +7051,16 @@ test('a failed archived Claude resume never replays a turn after a model event o
   }
 });
 
-test('an empty successful subprocess exit cannot acknowledge an archived Claude session', async () => {
+test('an empty successful subprocess exit cannot acknowledge either native session choice', async () => {
   const { createHash, randomUUID } = await import('node:crypto');
   const restored = { nativeId: randomUUID(), identity: createHash('sha256').update('').digest('hex') };
   const fake = makeFakeSpawn(child => setImmediate(() => child.finish(0)));
-  const result = collect();
-  await createClaudeBackend({spawn: fake.spawn}).handle(assign('follow-up'), result.emit, NEVER, {
-    restored, clear() { assert.fail(); }, save() { assert.fail(); }, selected() { assert.fail(); },
-  });
-  assert.equal(result.frames.find(f => f.type === 'task.fail')?.error.code, 'session_unconfirmed');
-  assert.ok(!result.frames.some(f => f.type === 'task.complete'));
+  for (const binding of [undefined, restored]) {
+    const result = collect();
+    await createClaudeBackend({spawn: fake.spawn}).handle(assign('follow-up'), result.emit, NEVER, {
+      restored: binding, clear() { assert.equal(binding, undefined); }, save() { assert.fail(); }, selected() { assert.fail(); },
+    });
+    assert.equal(result.frames.find(f => f.type === 'task.fail')?.error.code, 'session_unconfirmed');
+    assert.ok(!result.frames.some(f => f.type === 'task.complete'));
+  }
 });

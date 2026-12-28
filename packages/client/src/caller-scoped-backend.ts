@@ -969,6 +969,8 @@ export class CallerScopedBackend implements Backend {
     const store = this.pool.store;
     const layout = this.scheduler ? 'context' : 'shared';
     const workspaceContext = this.scheduler ? context : undefined;
+    const restored = persist ? store.restoredConversation(id, context, layout) : undefined;
+    if (restored) store.renewConversationNotice(id, context);
     const noticePending = !!store.restoreReceipt(id, workspaceContext, context) || store.workspaceReset(id);
     if (!persist && !noticePending) return;
     let selected = false;
@@ -976,7 +978,7 @@ export class CallerScopedBackend implements Backend {
     // so a stopped worker cannot modify a later allocation or deliver its notice.
     return {
       noticePending,
-      restored: persist ? store.restoredConversation(id, context, layout) : undefined,
+      restored,
       clear() { signal.throwIfAborted(); if (persist) store.setConversation(id, context, layout); },
       save(binding) { signal.throwIfAborted(); if (persist) store.setConversation(id, context, layout, binding); },
       selected: resumed => {

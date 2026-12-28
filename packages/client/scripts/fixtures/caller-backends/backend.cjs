@@ -78,8 +78,13 @@ process.stdin.on('data',chunk=>{
        errors:['No conversation found with session ID: '+session]});
      process.exitCode=1;process.stdin.destroy();continue;
    }
-   const result=execute(session,resumed,line);
+   if(line.includes('simulate silent startup')) { process.stdin.destroy();continue; }
    send({type:'system',subtype:'init',session_id:session});
+   if(line.includes('simulate transient model failure')) {
+     send({type:'result',subtype:'error_during_execution',is_error:true,result:'fixture temporary failure'});
+     process.exitCode=1;process.stdin.destroy();continue;
+   }
+   const result=execute(session,resumed,line);
    deliver(result,line,result=>{send({type:'result',subtype:'success',result});process.stdin.destroy();});
    continue;
   }
@@ -100,6 +105,11 @@ process.stdin.on('data',chunk=>{
      if(!item.path.startsWith('/tmp/vicoop-input-') || fs.readFileSync(item.path)[0]!==137)throw Error('input routed to wrong container');
     }
     const turnId=randomUUID();reply({turn:{id:turnId,status:'inProgress'}});
+    if(JSON.stringify(m.params).includes('simulate transient model failure')) {
+      setTimeout(()=>send({method:'turn/completed',params:{threadId:session,turn:{id:turnId,status:'failed',
+        error:{message:'fixture temporary failure'},items:[]}}}),10);
+      break;
+    }
     const result=execute(session,resumed,JSON.stringify(m.params));
     deliver(result,JSON.stringify(m.params),result=>setTimeout(()=>{send({method:'item/agentMessage/delta',params:{itemId:'message',delta:result,turnId}});send({method:'turn/completed',params:{threadId:session,turn:{id:turnId,status:'completed',items:[]}}});},10));
     break;

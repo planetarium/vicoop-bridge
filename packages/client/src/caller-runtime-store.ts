@@ -432,6 +432,13 @@ export class CallerRuntimeStore {
       .get(id, context, layout) as { binding: string | null } | undefined;
     if (row?.binding) return Binding.nullable().catch(null).parse(JSON.parse(row.binding)) ?? undefined;
   }
+  renewConversationNotice(id: string, context: string) {
+    // A prior request may have acknowledged its native resume before its model
+    // turn failed. The still-pending restored binding gets a new receipt on retry.
+    const parent = this.restoreReceipt(id)?.receipt ?? randomUUID();
+    this.db().prepare('INSERT OR IGNORE INTO conversation_notices VALUES (?,?,?,?,1)')
+      .run(id, context, parent, randomUUID());
+  }
   setConversation(id: string, context: string, layout: string, binding?: z.infer<typeof Binding>) {
     this.db().prepare('INSERT OR REPLACE INTO caller_conversations VALUES (?,?,?,?,0)')
       .run(id, context, layout, binding ? JSON.stringify(Binding.parse(binding)) : null);

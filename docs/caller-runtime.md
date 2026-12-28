@@ -516,7 +516,17 @@ An inconclusive native handshake fails the request and reports
 `conversationPending: true`. The next request can retry. The daemon only
 retries the current prompt when the backend explicitly rejected the session
 before executing a turn. Each known context has its own restore receipt.
-The bridge persists the notice for blocking and streaming requests.
+The bridge persists the notice for blocking and streaming requests. If a
+native resume succeeds but the model turn fails, the next request can
+resume the same session, even after the bridge stored the earlier notice
+and the daemon restarted.
+
+To exercise live model recall with a disposable pool, set
+`VICOOP_ARCHIVE_LIVE_KIND` to `claude` or `codex` and
+`VICOOP_ARCHIVE_LIVE_IMAGE` to a local caller image containing the native CLIs.
+With normal host provider authentication and Docker available, run
+`pnpm --filter @vicoop-bridge/client exec tsx --test src/caller-storage-init.integration.test.ts`.
+The test creates a private temporary state directory and uses real provider requests.
 
 `container list` includes archived scope IDs, byte counts and expiry.
 Dormant archives expire during daemon maintenance or admission. The next

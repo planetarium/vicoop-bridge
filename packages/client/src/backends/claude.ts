@@ -2285,10 +2285,7 @@ export function createClaudeBackend(
       const existing = stored?.callerKey === callerKey ? stored : undefined;
       const sessionId = existing?.sessionId ?? randomUUID();
       const isResume = existing !== undefined;
-      if (!isResume) {
-        conversation?.clear();
-        conversation?.selected(false);
-      }
+      if (!isResume) conversation?.clear();
       let writeId = 0;
       if (sessionReuseEligible) {
         // Refresh lastUsedAt eagerly: a concurrent second task on the same
@@ -3773,7 +3770,7 @@ export function createClaudeBackend(
         sessions.delete(task.contextId);
         return this.handle(task, rawEmit, signal, { ...conversation!, restored: undefined });
       }
-      if (isResume && confirmedSession) conversation?.selected(true);
+      if (confirmedSession) conversation?.selected(isResume);
       if (exit.error) {
         rollbackFreshSession();
         await closeCallerToolsMcp();
@@ -3880,7 +3877,7 @@ export function createClaudeBackend(
         return;
       }
 
-      if (conversation && sessionReuseEligible) {
+      if (conversation) {
         if (!confirmedSession) {
           // A clean process exit alone proves neither session selection nor
           // turn execution. Preserve a restored binding and never replay input.
@@ -3890,7 +3887,7 @@ export function createClaudeBackend(
           } });
           return;
         }
-        conversation.save({ nativeId: sessionId, identity });
+        if (sessionReuseEligible) conversation.save({ nativeId: sessionId, identity });
       }
       if (pendingInputRequest !== null) {
         emit({
