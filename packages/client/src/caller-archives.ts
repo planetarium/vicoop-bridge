@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, readdir, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, statfs, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { CallerRuntimeStore, CallerArchive } from './caller-runtime-store.js';
 import type { CallerStorage } from './caller-storage.js';
@@ -9,6 +9,7 @@ import type { CallerRuntimeOptions } from './caller-runtime-config.js';
 export class CallerArchiveUnavailableError extends Error {
   constructor(cause?: unknown) { super('Caller archive unavailable. Check local archive integrity, configuration and free space before retrying.', { cause }); }
 }
+export class CallerArchiveBackupError extends Error {}
 
 // The daemon owns the SQLite catalog and the directory. Only one pre-created
 // file is exposed to the trusted storage helper. Workload containers never
@@ -66,7 +67,7 @@ export class CallerArchives {
       if (hash.digest('hex') !== a.digest) throw new Error('archive checksum mismatch');
     } finally { await fd.close(); }
   }
-  async save(id: string, reason: 'expired' | 'capacity', signal?: AbortSignal) {
+  async prepareSave(id: string) {
     const policy = this.options.retention!.archive!;
     await this.collect();
     const scope = (await this.store.records()).find(row => row.id === id);
@@ -78,19 +79,25 @@ export class CallerArchives {
       if (!st.isFile()) throw new Error('unexpected archive directory entry');
       used += st.size;
     }
-    if (used + record.size > policy.maxStorageMiB * 1048576) throw new Error('caller archive quota exhausted');
+    if (used + record.size > policy.maxStorageMiB * 1048576) throw new CallerArchiveBackupError('caller archive quota exhausted');
+    const space = await statfs(this.directory);
+    if (space.bavail * space.bsize < record.size) throw new CallerArchiveBackupError('caller archive disk full');
     const generation = randomUUID();
     const path = this.file(generation);
     await (await open(path, 'wx', 0o600)).close();
     // An interruption here can leave an empty unknown file, never someone
     // else's file recorded as ours after an exclusive-create collision.
     await this.store.trackArchiveFile(generation, id);
+    return { id, scope, principalId: scope.principalId, record, generation, path };
+  }
+  async save(prepared: Awaited<ReturnType<CallerArchives['prepareSave']>>, reason: 'expired' | 'capacity', signal?: AbortSignal) {
+    const { id, scope, principalId, record, generation, path } = prepared;
     const digest = await this.storage.manage('backup', id, signal, { path });
     if (!digest) throw new Error('storage helper did not verify archive');
-    const archive = { id, kind: scope.kind, principalId: scope.principalId, namespace: scope.namespace,
+    const archive = { id, kind: scope.kind, principalId, namespace: scope.namespace,
       uuid: record.uuid, bytes: record.size, pool: record.pool, generation, digest,
       contexts: await this.store.contexts(id), preparation: (await this.store.preparation(id))?.version,
-      expires: Date.now() + policy.expireAfterMs };
+      expires: Date.now() + this.options.retention!.archive!.expireAfterMs };
     await this.verify(archive, signal);
     await this.syncDirectory(this.directory);
     signal?.throwIfAborted();

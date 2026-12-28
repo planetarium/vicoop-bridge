@@ -1,5 +1,5 @@
 import { listenCallerAdmin } from './caller-runtime-control.js';
-import { CallerArchiveUnavailableError } from './caller-archives.js';
+import { CallerArchiveBackupError, CallerArchiveUnavailableError } from './caller-archives.js';
 import type { RemovalReason } from './caller-runtime-store.js';
 import { managedDelivery } from './managed-files.js';
 import { cancelRuntime, cancellationSource, observeCancellation } from './runtime-cancellation.js';
@@ -138,10 +138,13 @@ export class CallerScopedBackend implements Backend {
     this.removing.add(id);
     this.cancelIdle(entry);
     let dismantling = false;
+    let copying = false;
     try {
       await entry.tail;
       if (!this.eligible(id, entry)) throw new Error('Scope busy or incomplete');
       await this.pool.validateRetainedStorage(id, signal);
+      const prepared = reason !== 'operator' && this.pool.options.retention?.archive?.enabled
+        ? await this.pool.archives.prepareSave(id) : undefined;
       signal?.throwIfAborted();
       if (this.stopped) throw new Error('Runtime stopped');
       dismantling = true;
@@ -151,7 +154,7 @@ export class CallerScopedBackend implements Backend {
         worker.close();
         await within(worker.settle(), 15000);
       }
-      if (reason !== 'operator' && this.pool.options.retention?.archive?.enabled) {
+      if (reason !== 'operator' && prepared) {
         await this.pool.stopForBackup(id);
         entry.contextWorkers.clear();
         entry.worker = undefined;
@@ -161,7 +164,9 @@ export class CallerScopedBackend implements Backend {
         // Original storage remains authoritative until the archive and removal
         // journal commit in one transaction.
         dismantling = false;
-        await this.pool.archives.save(id, reason, signal ?? this.shutdown.signal);
+        copying = true;
+        await this.pool.archives.save(prepared, reason, signal ?? this.shutdown.signal);
+        copying = false;
         dismantling = true;
       } else await this.pool.store.beginRemoval(id, reason);
       await this.pool.remove(id, true, reason);
@@ -171,6 +176,7 @@ export class CallerScopedBackend implements Backend {
       if (dismantling || error instanceof CallerStorageHelperUnconfirmedError || this.pool.store.removal(id))
         entry.quarantined = true;
       console.warn('Caller scope removal unconfirmed:', JSON.stringify({ scope: id, reason }));
+      if (copying) throw new CallerArchiveBackupError('caller archive backup failed', { cause: error });
       throw error;
     } finally {
       this.removing.delete(id);
@@ -189,7 +195,8 @@ export class CallerScopedBackend implements Backend {
           const entry = this.entries.get(id);
           const used = this.pool.store.lastUsed(id);
           if (entry && used !== null && Date.now() - used >= timeout && this.eligible(id, entry)) {
-            try { await this.removeEligible(id, 'expired'); } catch { /* Charged until recovery. */ }
+            try { await this.removeEligible(id, 'expired'); }
+            catch (error) { if (error instanceof CallerArchiveBackupError) break; }
           }
         }
       }).finally(() => this.scheduleExpiry()).catch(() => console.warn('Caller archive maintenance failed'));
@@ -405,6 +412,11 @@ export class CallerScopedBackend implements Backend {
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(), Math.max(0, deadline - Date.now()));
     const waiting = AbortSignal.any([signal, timeout.signal, this.shutdown.signal]);
+    const heartbeat = setInterval(() => {
+      if (!waiting.aborted) emit({ type: 'task.status', taskId: task.taskId,
+        status: { state: 'working', timestamp: new Date().toISOString() },
+        metadata: { 'vicoop.runtime': { phase: 'admission' } } });
+    }, 5000);
     this.waitingAdmission++;
     const admission = this.serialize(async () => {
       let release: (() => void) | undefined;
@@ -451,10 +463,10 @@ export class CallerScopedBackend implements Backend {
             try {
               await this.removeEligible(candidate.id, 'capacity', waiting);
               break;
-            } catch {
+            } catch (error) {
               // An unavailable/mounted candidate may be skipped. A committed
               // deletion still owns its slot and must be recovered first.
-              if (this.pool.store.removal(candidate.id)) break;
+              if (this.pool.store.removal(candidate.id) || error instanceof CallerArchiveBackupError) break;
             }
           }
         }
@@ -478,7 +490,7 @@ export class CallerScopedBackend implements Backend {
       this.fail(task, emit, error instanceof CallerQueueFullError ? 'runtime_capacity' :
         expired ? (this.scheduler ? 'runtime_queue_timeout' : 'runtime_timeout') : 'runtime_canceled',
         expired ? 'Caller admission timed out' : 'Caller admission canceled or queue full');
-    } finally { clearTimeout(timer); }
+    } finally { clearTimeout(timer); clearInterval(heartbeat); }
   }
   private contextKey(id: string, contextId: string) {
     return createHash('sha256').update(JSON.stringify([id, contextId])).digest('hex');

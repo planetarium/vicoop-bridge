@@ -31,6 +31,7 @@ test('verified archive is the only generation eligible for restore, expiry or co
     return fail === 'checksum' ? '0'.repeat(64) : digest;
   } } as unknown as CallerStorage;
   const archives = new CallerArchives(store, storage, opts);
+  const save = async (reason: 'expired' | 'capacity') => archives.save(await archives.prepareSave(id), reason);
   await archives.initialize();
   await store.reserve(id, 'claude', 'alice');
   await store.markAllocationComplete(id);
@@ -38,16 +39,16 @@ test('verified archive is the only generation eligible for restore, expiry or co
   await store.markContextReady(id, context);
   await store.setPreparation(id, 'v1', true);
   await writeFile(join(dir, 'archives', 'operator-file'), 'x');
-  await assert.rejects(archives.save(id, 'capacity'), /quota/);
+  await assert.rejects(save('capacity'), /quota/);
   await rm(join(dir, 'archives', 'operator-file'));
   for (fail of ['space', 'checksum'] as const) {
-    await assert.rejects(archives.save(id, 'expired'), /disk full|checksum/);
+    await assert.rejects(save('expired'), /disk full|checksum/);
     assert.equal(store.removal(id), undefined);
     assert.equal(store.archive(id), undefined);
     assert.equal(store.removable(id), true);
   }
   fail = undefined;
-  await archives.save(id, 'expired');
+  await save('expired');
   const a = store.archive(id)!;
   assert.equal(store.removal(id), 'expired');
   assert.equal((await stat(join(dir, 'archives', a.generation + '.img'))).mode & 0o777, 0o600);
@@ -75,7 +76,7 @@ test('verified archive is the only generation eligible for restore, expiry or co
   assert.equal(store.restoreReceipt(id), undefined);
   await archives.collect();
   assert.deepEqual(await readdir(join(dir, 'archives')), []);
-  await archives.save(id, 'capacity');
+  await save('capacity');
   const next = store.archive(id)!;
   assert.notEqual(next.generation, a.generation);
   await store.forget(id);

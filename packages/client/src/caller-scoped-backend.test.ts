@@ -1253,3 +1253,24 @@ test('unreadable managed input leaves the LRU workspace intact', async t => {
   assert.deepEqual(f.stops, []);
   assert.ok(await f.store.findPrincipal('alice'));
 });
+
+test('slow retention admission sends working heartbeats until the execution takes over', async t => {
+  const f = await retentionFixture(t, { maxScopes: 1, retention: { evictWhenFull: true, minIdleMs: 0 } });
+  await f.run();
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  let entered!: () => void, release!: () => void;
+  const checking = new Promise<void>(resolve => { entered = resolve; });
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  f.pool.validateRetainedStorage = async () => { entered(); await blocked; };
+  const frames: UpFrame[] = [];
+  const work = f.backend.handle(task('bob'), frame => frames.push(frame), new AbortController().signal);
+  try {
+    await checking;
+    for (let n = 0; n < 3; n++) t.mock.timers.tick(5000);
+    assert.equal(frames.filter(frame => frame.type === 'task.status' &&
+      (frame.metadata?.['vicoop.runtime'] as { phase?: string })?.phase === 'admission').length, 3);
+  } finally { release(); await work; }
+  const count = frames.length;
+  t.mock.timers.tick(15000);
+  assert.equal(frames.length, count);
+});

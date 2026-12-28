@@ -225,6 +225,12 @@ async function exerciseArchive(runtime: CallerRuntimeOptions, stateDirectory: st
   const alice = scopeDigest(agent, 'alice'), bob = scopeDigest(agent, 'bob');
   try {
     for (const context of ['one', 'two']) assert.equal((await request('alice', context, 'write')).at(-1)?.type, 'task.complete');
+    options.retention!.archive!.maxStorageMiB = 1;
+    assert.equal((await request('bob', 'one', 'write')).at(-1)?.type, 'task.fail');
+    const continued = await request('alice', 'two', 'read');
+    assert.equal(continued.at(-1)?.type, 'task.complete');
+    assert.doesNotMatch(JSON.stringify(continued), /"conversationReset":true/);
+    options.retention!.archive!.maxStorageMiB = 128;
     const commit = pool.store.commitArchive.bind(pool.store);
     pool.store.commitArchive = async () => { throw new Error('injected catalog disk full after snapshot'); };
     assert.equal((await request('bob', 'one', 'write')).at(-1)?.type, 'task.fail');

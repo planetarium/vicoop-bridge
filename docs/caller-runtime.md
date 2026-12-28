@@ -463,14 +463,18 @@ accept positive integers. Each uncompressed snapshot uses the full
 victim when another caller needs a slot to restore. An unexpired archive
 is never displaced to satisfy this budget.
 
-The daemon settles the caller's workers, stops its containers, detaches
+The daemon checks quota and available disk space before stopping any worker.
+A capacity rejection leaves running conversations available. The daemon
+then settles the caller's workers, stops its containers, detaches
 the idle ext4 image, checks its filesystem and copies the entire image.
 This includes the private workspace, all context workspaces and their
 session directories. Shared mounts and container tmpfs are excluded.
 The helper and the daemon verify the image against the source checksum
 before the daemon commits the archive reference and removal intent together.
 A failed backup, exhausted quota, full disk or unconfirmed cleanup keeps
-the original slot charged. Once removal has committed, startup verifies
+the original slot charged. A failure after the worker stops can reset that
+caller's in-memory conversation. The daemon stops that eviction pass after a
+copy failure. Once removal has committed, startup verifies
 the archive again before finishing an interrupted removal.
 
 Files live at `<stateDirectory>/archives/<generation>.img` on the local
