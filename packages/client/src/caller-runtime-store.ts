@@ -347,9 +347,11 @@ export class CallerRuntimeStore {
       CREATE TABLE IF NOT EXISTS workspace_resets (id TEXT PRIMARY KEY, receipt TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS scope_archives (id TEXT PRIMARY KEY, record TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS archive_files (generation TEXT PRIMARY KEY, scope TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS workspace_restores (id TEXT PRIMARY KEY, receipt TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS workspace_restores (id TEXT PRIMARY KEY, receipt TEXT NOT NULL, contexts TEXT NOT NULL DEFAULT '[]');
       CREATE TABLE IF NOT EXISTS file_deliveries (id TEXT NOT NULL, execution TEXT NOT NULL, receipt TEXT PRIMARY KEY);
     `);
+    if (!db.prepare('PRAGMA table_info(workspace_restores)').all().some(column => (column as { name: string }).name === 'contexts'))
+      db.exec("ALTER TABLE workspace_restores ADD COLUMN contexts TEXT NOT NULL DEFAULT '[]'");
     for (const row of db.prepare('SELECT scope, context FROM caller_contexts').all()) {
       const value = z.object({ scope: z.string().regex(/^[a-f0-9]{64}$/), context: z.string().regex(/^[a-f0-9]{64}$/) }).parse(row);
       this.validateRecord(db.prepare('SELECT * FROM scopes WHERE id = ?').get(value.scope), value.scope);
@@ -455,7 +457,8 @@ export class CallerRuntimeStore {
       if (archive.preparation)
         db.prepare('INSERT OR IGNORE INTO preparations VALUES (?,?,1)').run(archive.id, archive.preparation);
       db.prepare('DELETE FROM workspace_resets WHERE id=?').run(archive.id);
-      db.prepare('INSERT OR REPLACE INTO workspace_restores VALUES (?,?)').run(archive.id, randomUUID());
+      db.prepare('INSERT OR REPLACE INTO workspace_restores (id,receipt,contexts) VALUES (?,?,?)')
+        .run(archive.id, randomUUID(), JSON.stringify(archive.contexts));
       this.discardArchive(archive.id);
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
@@ -486,9 +489,12 @@ export class CallerRuntimeStore {
   workspaceReset(id: string): boolean {
     return !!this.db().prepare('SELECT id FROM workspace_resets WHERE id = ?').get(id);
   }
-  restoreReceipt(id: string): string | undefined {
-    const row = this.db().prepare('SELECT receipt FROM workspace_restores WHERE id=?').get(id);
-    return row ? z.object({ receipt: z.string().uuid() }).parse(row).receipt : undefined;
+  restoreReceipt(id: string, context?: string) {
+    const row = this.db().prepare('SELECT receipt,contexts FROM workspace_restores WHERE id=?').get(id);
+    if (!row) return;
+    const value = z.object({ receipt: z.string().uuid(), contexts: z.string() }).parse(row);
+    const contexts = z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(4096).parse(JSON.parse(value.contexts));
+    return { receipt: value.receipt, workspaceRestored: context === undefined || contexts.includes(context) };
   }
   resetReceipt(id: string): string {
     return z.object({ receipt: z.string().uuid() }).parse(

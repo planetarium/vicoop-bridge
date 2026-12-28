@@ -41,6 +41,12 @@ test('verified archive is the only generation eligible for restore, expiry or co
   await writeFile(join(dir, 'archives', 'operator-file'), 'x');
   await assert.rejects(save('capacity'), /quota/);
   await rm(join(dir, 'archives', 'operator-file'));
+  const track = store.trackArchiveFile;
+  store.trackArchiveFile = async () => { throw new Error('injected journal disk full'); };
+  try { await assert.rejects(save('expired'), /injected journal disk full/); }
+  finally { store.trackArchiveFile = track; }
+  await archives.collect();
+  assert.deepEqual(await readdir(join(dir, 'archives')), []);
   for (fail of ['space', 'checksum'] as const) {
     await assert.rejects(save('expired'), /disk full|checksum/);
     assert.equal(store.removal(id), undefined);
@@ -69,9 +75,11 @@ test('verified archive is the only generation eligible for restore, expiry or co
   assert.equal(store.workspaceReset(id), false);
   assert.equal(await store.contextReady(id, context), true);
   assert.deepEqual(await store.preparation(id), { version: 'v1', ready: true });
-  const receipt = store.restoreReceipt(id)!;
+  const { receipt } = store.restoreReceipt(id)!;
+  assert.equal(store.restoreReceipt(id, context)?.workspaceRestored, true);
+  assert.equal(store.restoreReceipt(id, 'c'.repeat(64))?.workspaceRestored, false);
   store.confirmStoredOutput(id, 'execution', randomUUID());
-  assert.equal(store.restoreReceipt(id), receipt);
+  assert.equal(store.restoreReceipt(id)?.receipt, receipt);
   store.confirmStoredOutput(id, 'execution', receipt);
   assert.equal(store.restoreReceipt(id), undefined);
   await archives.collect();

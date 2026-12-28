@@ -272,6 +272,14 @@ async function exerciseArchive(runtime: CallerRuntimeOptions, stateDirectory: st
     assert.match(JSON.stringify(returns), /"archiveRestored":true,"workspaceRestored":true,"conversationReset":true/);
     assert.equal(pool.store.archive(alice), undefined);
     await assert.rejects(stat(path), { code: 'ENOENT' });
+    options.maxContexts = 3;
+    for (const [operation, reset] of [['write', true], ['read', false]] as const) {
+      const frames = await request('alice', 'new-after-restore', operation);
+      assert.equal(frames.at(-1)?.type, 'task.complete');
+      const notice = frames.find(f => f.type === 'task.status' && f.callerOutputId);
+      assert.deepEqual(notice?.type === 'task.status' && notice.metadata?.['vicoop.runtime'],
+        { archiveRestored: true, workspaceRestored: false, conversationReset: reset });
+    }
     // Model an interrupted backup that left a tracked staging generation.
     const staged = randomUUID(), partial = join(stateDirectory, 'archives', staged + '.img');
     await writeFile(partial, 'previous caller data', { mode: 0o600 });

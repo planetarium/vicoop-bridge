@@ -620,7 +620,7 @@ export class CallerScopedBackend implements Backend {
         } });
         resuming = false;
       }
-      if (!this.notifyWorkspace(id, task, emit, true) && entry.recovered && !entry.contexts.has(context)) {
+      if (!this.notifyWorkspace(id, task, emit, !entry.contexts.has(context)) && entry.recovered && !entry.contexts.has(context)) {
         emit({
           type: 'task.status',
           taskId: task.taskId,
@@ -860,7 +860,7 @@ export class CallerScopedBackend implements Backend {
         entry.contextWorkers.set(context, worker);
       }
       // A sibling may have acknowledged the reset while the factory was waiting.
-      if (!this.notifyWorkspace(id, task, emit, container.recovered) && created) emit({ type: 'task.status', taskId: task.taskId,
+      if (!this.notifyWorkspace(id, task, emit, created, context) && created) emit({ type: 'task.status', taskId: task.taskId,
         status: { state: 'working', timestamp: new Date().toISOString() },
         metadata: { 'vicoop.runtime': { workspaceMode: 'context', workspaceRestored: container.recovered,
           conversationReset: entry.recovered || entry.contexts.has(context), legacyWorkspace: '/caller-workspace' } } });
@@ -940,14 +940,14 @@ export class CallerScopedBackend implements Backend {
   }
   holdFileDelivery(id: string, execution: string) { return this.pool.store.holdFileDelivery(id, execution); }
   confirmStoredOutput(id: string, execution: string, receipt: string) { this.pool.store.confirmStoredOutput(id, execution, receipt); }
-  private notifyWorkspace(id: string, task: TaskAssignFrame, emit: Emit, workspaceRestored: boolean) {
-    const receipt = this.pool.store.restoreReceipt(id);
-    if (receipt) {
-      emit({ type: 'task.status', taskId: task.taskId, callerOutputId: receipt,
+  private notifyWorkspace(id: string, task: TaskAssignFrame, emit: Emit, conversationReset: boolean, context?: string) {
+    const notice = this.pool.store.restoreReceipt(id, context);
+    if (notice) {
+      emit({ type: 'task.status', taskId: task.taskId, callerOutputId: notice.receipt,
         status: { state: 'working', timestamp: new Date().toISOString(), message: {
           role: 'agent', messageId: `${task.executionId}-archive-restored`,
-          parts: [{ kind: 'text', text: 'Your saved caller files were restored. This request starts a new conversation.' }],
-        } }, metadata: { 'vicoop.runtime': { archiveRestored: true, workspaceRestored, conversationReset: true } } });
+          parts: [{ kind: 'text', text: 'Your saved caller files were restored. Conversation history from before the restore is unavailable.' }],
+        } }, metadata: { 'vicoop.runtime': { archiveRestored: true, workspaceRestored: notice.workspaceRestored, conversationReset } } });
       return true;
     }
     if (!this.pool.store.workspaceReset(id)) return false;

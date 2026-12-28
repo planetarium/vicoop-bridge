@@ -410,15 +410,31 @@ export class DockerCallerRuntimePool {
   private storageSuffixes(): string[] {
     return this.options.fixedImageStorage ? ['storage'] : ['workspace', 'sessions'];
   }
+  private overlapsArchiveDirectory(source: string) {
+    const archives = this.store.directory + '/archives';
+    return source === '/' || source === archives || source.startsWith(archives + '/') || archives.startsWith(source + '/');
+  }
   private async validateSharedVolumes(signal?: AbortSignal): Promise<void> {
     for (const { volume } of this.options.sharedVolumes) {
       const result = await this.command(['volume', 'inspect', volume], signal);
       const [info] = JSON.parse(result);
+      if (this.options.retention?.archive?.enabled && (typeof info?.Mountpoint !== 'string' || !info.Mountpoint.startsWith('/')))
+        throw new Error('shared volume mountpoint is required to isolate caller archives');
       if (info?.Name !== volume || info.Driver !== 'local' ||
           Object.keys(info.Options ?? {}).length ||
           Object.keys(info.Labels ?? {}).some(key => key.startsWith('vicoop.')) ||
-          volume === this.options.fixedImageStorage?.poolVolume)
+          volume === this.options.fixedImageStorage?.poolVolume ||
+          (typeof info.Mountpoint === 'string' && this.overlapsArchiveDirectory(info.Mountpoint)))
         throw new Error('shared volume must be an existing operator-owned plain local volume');
+      // A local Docker data root can itself be a symlink. VM mountpoints
+      // usually do not exist on the client host, so also check Docker's path above.
+      if (info.Mountpoint && this.options.retention?.archive?.enabled) {
+        const canonical = await realpath(info.Mountpoint).catch(error => {
+          if (error.code !== 'ENOENT' && error.code !== 'EACCES') throw error;
+        });
+        if (canonical && this.overlapsArchiveDirectory(canonical))
+          throw new Error('shared volume overlaps private caller archives');
+      }
     }
   }
   private async validateSharedBinds(signal?: AbortSignal): Promise<void> {
@@ -438,9 +454,7 @@ export class DockerCallerRuntimePool {
       try {
         if (await realpath(source) !== source || !(await stat(source)).isDirectory())
           throw new Error('noncanonical source');
-        const state = this.store.directory;
-        const archives = state + '/archives';
-        if (source === archives || source.startsWith(archives + '/') || archives.startsWith(source + '/'))
+        if (this.overlapsArchiveDirectory(source))
           throw new Error('shared bind overlaps private caller archives');
       } catch (cause) {
         throw new Error(`shared bind source must be an existing canonical directory (no symlink components): ${source}`, { cause });
@@ -953,6 +967,7 @@ export class DockerCallerRuntimePool {
     // physical purge leaves only journaled files for startup collection.
     this.store.retireDormantArchive(id);
     await this.archives.purgeFiles(id);
+    console.warn('Caller scope removal:', JSON.stringify({ scope: id, reason: 'operator', resources: 'absent', archived: true }));
   }
   async remove(id: string, deleteData: boolean, reason: RemovalReason = 'operator'): Promise<void> {
     if (!this.locked) throw new Error('caller pool is not initialized');

@@ -84,10 +84,16 @@ export class CallerArchives {
     if (space.bavail * space.bsize < record.size) throw new CallerArchiveBackupError('caller archive disk full');
     const generation = randomUUID();
     const path = this.file(generation);
-    await (await open(path, 'wx', 0o600)).close();
-    // An interruption here can leave an empty unknown file, never someone
-    // else's file recorded as ours after an exclusive-create collision.
+    // Under the exclusive state lock, journal a new name before creating any
+    // disk entry. An interrupted or rejected journal write leaves no payload.
+    const existing = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    if (existing) throw new Error('archive generation collision');
     await this.store.trackArchiveFile(generation, id);
+    const fd = await open(path, 'wx', 0o600).catch(error => {
+      if (error.code === 'EEXIST') this.store.forgetArchiveFile(generation);
+      throw error;
+    });
+    await fd.close();
     return { id, scope, principalId: scope.principalId, record, generation, path };
   }
   async save(prepared: Awaited<ReturnType<CallerArchives['prepareSave']>>, reason: 'expired' | 'capacity', signal?: AbortSignal) {

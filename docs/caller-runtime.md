@@ -455,7 +455,7 @@ the following `retention` object under `backends.<kind>.caller_runtime`.
 ```
 
 This example reclaims scopes after 14 idle days or, at capacity, after at
-least five idle days. Archives are opt-in. Each successful backup starts its
+least three idle days. Archives are opt-in. Each successful backup starts its
 own 30-day retention clock. The default archive budget is 10 GiB **per
 state directory**, separate from the live pool budget. Both archive limits
 accept positive integers. Each uncompressed snapshot uses the full
@@ -495,7 +495,9 @@ past its original expiry while a reservation exists. Failed verification
 blocks execution. After successful restore `vicoop.runtime` reports
 `archiveRestored: true` and `conversationReset: true`. `workspaceRestored`
 indicates whether the requested workspace was restored (a new context gets
-its own fresh workspace). Claude's context-to-session IDs and Codex's
+its own fresh workspace). If the notice is repeated before acknowledgement,
+workspace provenance stays fixed and a reused conversation reports
+`conversationReset: false`. Claude's context-to-session IDs and Codex's
 context-to-thread IDs are in-memory worker mappings. Their on-disk session
 files survive, but both backends start a new conversation. Upgrade the
 bridge server for durable restore notices on blocking requests.
