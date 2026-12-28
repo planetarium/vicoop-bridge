@@ -236,5 +236,7 @@ export async function createCallerRuntime(args: {
   );
   backend.remoteApprovals = args.kind === 'claude' ? args.claude?.remoteApprovals === true : args.codex?.approvalDecision === 'remote';
   await backend.initialize();
+  try { await backend.startAdministration(); }
+  catch (error) { await backend.close(); throw error; }
   return backend;
 }

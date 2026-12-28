@@ -20,6 +20,9 @@ import {
   type CallerDatabase,
 } from './caller-runtime-sqlite.js';
 
+const RemovalReason = z.enum(['expired', 'capacity', 'operator']);
+export type RemovalReason = z.infer<typeof RemovalReason>;
+
 export class CallerContextCapacityError extends Error {
   constructor() { super('Retained caller context capacity reached'); }
 }
@@ -204,7 +207,7 @@ export class CallerRuntimeStore {
     const databasePath = join(this.directory, 'state.sqlite');
     const Manifest = z
       .object({
-        version: z.union([z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(6), z.literal(7), z.literal(8)]),
+        version: z.union([z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(6), z.literal(7), z.literal(8), z.literal(9)]),
         agentId: z.literal(this.agentId),
         host: z.literal(hostname()),
         migration: z.literal('json').optional(),
@@ -329,12 +332,64 @@ export class CallerRuntimeStore {
     db.exec('CREATE TABLE IF NOT EXISTS storage_helpers (id TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL)');
     db.exec('CREATE TABLE IF NOT EXISTS runtime_lifecycle (id TEXT PRIMARY KEY NOT NULL, record TEXT NOT NULL)');
     db.exec('CREATE TABLE IF NOT EXISTS caller_contexts (scope TEXT NOT NULL, context TEXT NOT NULL, ready INTEGER NOT NULL DEFAULT 0 CHECK (ready IN (0,1)), PRIMARY KEY (scope, context))');
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS scope_activity (id TEXT PRIMARY KEY, used INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS scope_removals (id TEXT PRIMARY KEY, reason TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS workspace_resets (id TEXT PRIMARY KEY);
+      CREATE TABLE IF NOT EXISTS file_deliveries (id TEXT NOT NULL, execution TEXT NOT NULL, outstanding INTEGER NOT NULL, PRIMARY KEY(id, execution));
+    `);
     for (const row of db.prepare('SELECT scope, context FROM caller_contexts').all()) {
       const value = z.object({ scope: z.string().regex(/^[a-f0-9]{64}$/), context: z.string().regex(/^[a-f0-9]{64}$/) }).parse(row);
       this.validateRecord(db.prepare('SELECT * FROM scopes WHERE id = ?').get(value.scope), value.scope);
     }
     if (migrating) await this.atomicWrite(manifestPath, expected);
     // Legacy JSON files remain as an inert migration backup, never read again.
+  }
+  // Older daemons cannot honor a removal journal, delivery hold or activity clock.
+  async enableRetentionTracking(): Promise<void> {
+    if (this.manifestVersion < 9) await this.advanceManifest(9);
+    this.db().prepare('INSERT OR IGNORE INTO scope_activity SELECT id, ? FROM scopes').run(Date.now());
+  }
+  lastUsed(id: string): number | null {
+    const row = this.db().prepare('SELECT used FROM scope_activity WHERE id = ?').get(id);
+    return row ? z.object({ used: z.number().int().nonnegative() }).parse(row).used : null;
+  }
+  touch(id: string): void {
+    this.db().prepare('UPDATE scope_activity SET used = ? WHERE id = ?').run(Date.now(), id);
+  }
+  removable(id: string): boolean {
+    return !!this.db().prepare(`SELECT id FROM completed_allocations WHERE id = ?
+      AND id NOT IN (SELECT id FROM pending_reservations)
+      AND id NOT IN (SELECT id FROM preparations WHERE ready = 0)
+      AND id NOT IN (SELECT scope FROM caller_contexts WHERE ready = 0)
+      AND id NOT IN (SELECT id FROM storage_helpers)
+      AND id NOT IN (SELECT id FROM scope_removals)
+      AND id NOT IN (SELECT id FROM file_deliveries WHERE outstanding > 0)`).get(id);
+  }
+  hasUndeliveredFiles(id: string): boolean {
+    return !!this.db().prepare('SELECT id FROM file_deliveries WHERE id = ? AND outstanding > 0 LIMIT 1').get(id);
+  }
+  holdFileDelivery(id: string, execution: string): void {
+    this.db().prepare('INSERT INTO file_deliveries VALUES (?, ?, 1) ON CONFLICT(id, execution) DO UPDATE SET outstanding = outstanding + 1').run(id, execution);
+  }
+  confirmFileDelivery(id: string, execution: string): void {
+    this.db().prepare('UPDATE file_deliveries SET outstanding = outstanding - 1 WHERE id = ? AND execution = ? AND outstanding > 0').run(id, execution);
+    this.db().prepare('DELETE FROM file_deliveries WHERE id = ? AND execution = ? AND outstanding = 0').run(id, execution);
+  }
+  removal(id: string): RemovalReason | undefined {
+    const row = this.db().prepare('SELECT reason FROM scope_removals WHERE id = ?').get(id);
+    return row ? z.object({ reason: RemovalReason }).parse(row).reason : undefined;
+  }
+  async beginRemoval(id: string, reason: RemovalReason): Promise<void> {
+    this.validateRecord(this.db().prepare('SELECT * FROM scopes WHERE id = ?').get(id), id);
+    await this.enableRetentionTracking();
+    this.db().prepare('INSERT OR IGNORE INTO scope_removals VALUES (?, ?)').run(id, reason);
+  }
+  workspaceReset(id: string): boolean {
+    return !!this.db().prepare('SELECT id FROM workspace_resets WHERE id = ?').get(id);
+  }
+  acknowledgeReset(id: string): void {
+    this.db().prepare('DELETE FROM workspace_resets WHERE id = ?').run(id);
   }
   private async atomicWrite(path: string, value: unknown): Promise<void> {
     const next = join(this.directory, `.record-${randomUUID()}`);
@@ -407,6 +462,7 @@ export class CallerRuntimeStore {
           record.agentId,
           record.principalId,
         );
+        db.prepare('INSERT OR REPLACE INTO scope_activity VALUES (?, ?)').run(id, Date.now());
         if (requirePreflight) db.prepare('INSERT INTO pending_reservations (id) VALUES (?)').run(id);
       }
       db.exec('COMMIT');
@@ -520,9 +576,15 @@ export class CallerRuntimeStore {
   async forget(id: string, preservePreparation = false): Promise<void> {
     if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('invalid scope ID');
     if (await this.storageHelper(id)) throw new Error('storage helper termination must be confirmed before forgetting scope');
+    // A crash before commit can retry unlink; after commit the slot is free.
+    await rm(join(this.directory, `${id}.json`), { force: true });
     const db = this.db();
     db.exec('BEGIN IMMEDIATE');
     try {
+      db.prepare('INSERT OR IGNORE INTO workspace_resets SELECT id FROM scope_removals WHERE id = ?').run(id);
+      db.prepare('DELETE FROM scope_removals WHERE id = ?').run(id);
+      db.prepare('DELETE FROM scope_activity WHERE id = ?').run(id);
+      db.prepare('DELETE FROM file_deliveries WHERE id = ?').run(id);
       if (!preservePreparation) db.prepare('DELETE FROM preparations WHERE id = ?').run(id);
       db.prepare('DELETE FROM caller_contexts WHERE scope = ?').run(id);
       db.prepare('DELETE FROM fixed_storage WHERE id = ?').run(id);
@@ -532,7 +594,5 @@ export class CallerRuntimeStore {
       db.prepare('DELETE FROM scopes WHERE id = ?').run(id);
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
-    // A migrated JSON backup also contains user identity; delete it with the scope.
-    await rm(join(this.directory, `${id}.json`), { force: true });
   }
 }

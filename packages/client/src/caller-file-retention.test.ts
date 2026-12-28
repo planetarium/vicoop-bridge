@@ -89,10 +89,23 @@ async function exerciseBatch(config: CallerFileDeliveryOptions, count: number, s
       } else if (frame.type === 'task.fail') failures.push(frame.error.code);
     });
   });
+  const holds = new Map<string, number>();
   const client = new Client({ serverUrl: url, token: 'test', agentId: 'agent', backendKind: 'claude',
     maxPendingBytes: oldBudget ? 18 * MiB : callerFilePendingBytes(config, scopes),
     heartbeatIntervalMs: 0, reconnectDelayMs: oldBudget ? 60_000 : 10, logLevel: 'silent',
-    backend: { name: 'file-retention', requiresCallerScope: true, handle: async (task, emit, signal) => {
+    backend: { name: 'file-retention', requiresCallerScope: true,
+      holdFileDelivery(scope, execution) {
+        const key = scope + execution;
+        holds.set(key, (holds.get(key) ?? 0) + 1);
+      },
+      confirmFileDelivery(scope, execution) {
+        const key = scope + execution;
+        const count = holds.get(key);
+        assert.ok(count);
+        if (count === 1) holds.delete(key);
+        else holds.set(key, count - 1);
+      },
+      handle: async (task, emit, signal) => {
       active++; maxActive = Math.max(active, maxActive);
       try {
         if (++entered === scopes) release();
@@ -134,6 +147,8 @@ async function exerciseBatch(config: CallerFileDeliveryOptions, count: number, s
     // released by sending a second full batch on the same caller scopes.
     for (const terminal of terminals.slice(-scopes)) socket.send(encodeFrame({ type: 'task.ack',
       taskId: terminal.taskId, executionId: terminal.executionId, acceptedSeq: terminal.seq }));
+    assert.deepEqual([...holds.values()], Array(scopes).fill(count));
+    await waitFor(() => holds.size === 0, 'file delivery remained blocked after cumulative acknowledgement');
     const previousTerminals = terminals.length, previousArtifacts = artifacts.length;
     entered = 0;
     gate = new Promise<void>(resolve => { release = resolve; });

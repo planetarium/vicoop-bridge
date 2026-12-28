@@ -7,7 +7,7 @@ public agent identity and bridge connection. A new `contextId` from the same
 principal uses the same container and workspace, with a separate conversation.
 
 This is opt-in. OpenClaw, unsupported delegation profiles, OpenAI compatibility, caller tools,
-general MCP integration and automatic idle reclamation are not supported in
+and general MCP integration are not supported in
 this mode. Claude supports opt-in outgoing file delivery through the bridge-owned
 `send_file` helper described below; Codex supports the same opt-in file delivery. The two execution modes are `host` (default) and
 `container` (dedicated per caller); shared-container execution is no longer
@@ -308,7 +308,7 @@ Shorter timeouts reclaim runtime memory and processes sooner, at the cost of
 more container/worker startup latency and more frequent conversation resets.
 This does not reclaim disk space or admit additional retained callers:
 `maxScopes` still counts stopped scopes, and storage reservations remain charged.
-There is no LRU eviction or automatic scope deletion.
+Deleting idle scopes requires a separate [retention policy](#caller-data-retention).
 
 Lifecycle logs use `Caller runtime lifecycle:` and an opaque scope digest,
 without principal IDs, prompts, credentials or backend error text. Offline
@@ -361,8 +361,7 @@ host memory savings, and the replies used the synthetic protocols above.
 
 ## Capacity and storage limits
 
-Scope count includes retained stopped scopes; it does not automatically evict
-users. Queue length, conversations per scope, task duration, container CPU,
+Scope count includes retained stopped scopes. Automatic deletion is disabled by default. Queue length, conversations per scope, task duration, container CPU,
 memory and PIDs are bounded. Full-capacity requests fail explicitly.
 
 Normal `container init` enables fixed ext4 storage: `storageMiB` is the total
@@ -377,9 +376,65 @@ remain open. Intermediate development configs without `fixedImageStorage` still
 use monitored volumes; retained ordinary-volume scopes cannot be adopted by init.
 No migration of that unpublished format is provided.
 
+## Caller data retention
+
+`container list` and `container remove SCOPE` work while the daemon is running.
+They use a host-user-only Unix socket for this agent, backend and state
+directory. Listing returns JSON with `retainedScopes`, `maxScopes`, and
+`scopes[].lastUsedAt` (UTC). The daemon warns at 80% capacity (rounded up)
+and at full capacity. Existing callers can still run when all slots are taken.
+
+Both automatic policies are off by default. For example, the following
+`caller_runtime` setting enables expiration after 14 days and allows a new
+caller at capacity to evict a caller last used at least three days ago.
+
+```json
+"retention": {
+  "expireAfterMs": 1209600000,
+  "evictWhenFull": true,
+  "minIdleMs": 259200000
+}
+```
+
+- Omit `expireAfterMs` to disable expiration. A positive integer enables a
+  periodic check, at most one minute apart while the daemon is available.
+  Eligible scopes expire once their most recent request is that old.
+- `evictWhenFull` defaults to `false`. When enabled, admission at capacity
+  selects the least recently used eligible scope. `minIdleMs` applies to this
+  selection and defaults to 24 hours. Zero allows immediate reuse of idle
+  capacity. If no eligible slot can be reclaimed, the request fails with
+  `runtime_capacity`.
+- A validated request refreshes an existing caller's activity time. Older
+  scopes without timestamps get a fresh interval when the upgraded daemon
+  first starts. Offline listing can show `null` before that first start.
+- Online operator removal bypasses the age threshold. Running and queued
+  requests, native approval waits, unacknowledged file delivery, incomplete
+  setup/allocation/context initialization and uncertain cleanup protect a scope.
+  File delivery is held from frame emission through the bridge's acknowledgement,
+  including managed uploads and reconnect replay. An unconfirmed delivery
+  survives restart and is shown as `unconfirmedFiles`. A lost acknowledgement
+  can keep the slot occupied even if the recipient received the file.
+- Each removal permanently deletes the caller container and networks, its private
+  workspace and session volumes, **all** context workspaces and session files,
+  the fixed backing image/reservation, preparation state and caller identity
+  record. Other scopes, the shared pool, shared volumes and host binds remain.
+  Make an offline backup before enabling a policy if these files must be kept.
+  Idle stop, restart and `container recreate` preserve caller files.
+- The client journals the removal and charges the slot until cleanup is confirmed.
+  Startup finishes interrupted removals, including after an automatic policy
+  is turned off. Inspect ownership or storage errors before retrying. The
+  removal log includes the opaque scope digest and reason (`operator`, `expired`
+  or `capacity`). An opaque reset marker survives deletion. The caller's next
+  successful workspace acquisition reports `workspaceReset: true`,
+  `workspaceRestored: false` and `conversationReset: true` in `vicoop.runtime`.
+- Starting this daemon upgrades the state manifest to version 9 so older
+  binaries cannot ignore activity, delivery holds or unfinished removals.
+  Preserve an offline backup before upgrading if a binary rollback is needed.
+
 ## Offline administration
 
-Stop the daemon first. Administration takes the same exclusive ownership lock
+Stop the daemon for inspect, setup, prepare, recover, validate and recreate.
+When the daemon is stopped, list and remove also work offline. Administration takes the same exclusive ownership lock
 and refuses to operate while a live owner or running managed container exists.
 Stopped containers can be recreated or deleted after changing CPU, memory, PID
 or scope-count limits. Ownership checks still apply. Offline cleanup can remove an owned, stopped
@@ -1032,8 +1087,8 @@ reservation is made for each context. A full shared filesystem can affect all
 contexts of that caller. This is not per-context disk quota or transactional
 rollback; partial writes survive failures. Legacy monitored-volume storage is
 rejected for concurrency because it cannot provide this enforced aggregate bound.
-Context files are retained until explicit caller data removal. There is no
-automatic context eviction or background data deletion.
+Context files live until the whole caller scope is removed by an operator or an
+opt-in retention policy. Individual contexts are never automatically evicted.
 
 CPU, memory, PIDs and tmpfs limits apply **per execution container**. Budget host
 resources for up to `global` containers, plus bounded allocation/storage helpers

@@ -93,6 +93,11 @@ export const CallerRuntimeConfig = z
       queueTimeoutMs: z.number().int().min(1000).max(3600000).default(600000),
     }).strict().optional(),
     maxScopes: z.number().int().min(1).max(32).default(8),
+    retention: z.object({
+      expireAfterMs: z.number().int().positive().safe().optional(),
+      evictWhenFull: z.boolean().default(false),
+      minIdleMs: z.number().int().nonnegative().safe().default(86_400_000),
+    }).strict().optional(),
     queueLimit: z.number().int().min(0).max(128).default(16),
     maxContexts: z.number().int().min(1).max(4096).default(256),
     taskTimeoutMs: z.number().int().min(1000).max(3600000).default(600000),

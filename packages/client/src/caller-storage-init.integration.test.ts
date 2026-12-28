@@ -123,7 +123,16 @@ USER node
     assert.equal(await pool.store.fixedStorage(id), identity);
     assert.equal(await command(['exec', pool.name(id), 'node', '-e',
       "const fs=require('fs');console.log(fs.readFileSync('/workspace/retained','utf8')+':'+fs.readFileSync('/data/sessions/claude/config/retained','utf8'))"]), 'workspace:session');
-    await pool.remove(id, true); await pool.close(); pool = undefined;
+    // Interrupt after the fixed-storage helper confirmed catalog/image deletion,
+    // before committing the scope record. Startup must safely repeat that boundary.
+    pool.store.forget = async () => { throw new Error('injected before final commit'); };
+    await assert.rejects(pool.remove(id, true), /injected before final commit/);
+    assert.deepEqual(await pool.store.scopes(), [id]);
+    await pool.close();
+    pool = new DockerCallerRuntimePool('claude', runtime, config.agent_id);
+    assert.deepEqual(await pool.initialize(), []);
+    assert.equal(pool.store.workspaceReset(id), true);
+    await pool.close(); pool = undefined;
     // Probe space is returned; a subsequent initializer can still allocate it.
     await runCallerContainerInit({ ...options, kind: 'codex', configPath: paths[1] });
     // Rejected new policy must not publish an unusable immutable pool.

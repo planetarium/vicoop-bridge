@@ -27,7 +27,7 @@ for (const kind of ['claude', 'codex'] as const) {
     let generation = 0, currentId = '', factories = 0;
     const live = new Set<string>(), execTargets: string[] = [], cleanupTargets: string[] = [], started: string[] = [];
     const relays: (EventEmitter & { stdin: PassThrough; stdout: PassThrough; stderr: PassThrough })[] = [];
-    const pool = { kind, options, initialize: async () => [], close: async () => {},
+    const pool = { kind, options, store: { touch() {}, workspaceReset: () => false }, initialize: async () => [], close: async () => {},
       acquireContext: async (id: string, context: string, _signal: AbortSignal, _principal: string, retained: () => void) => {
         retained(); currentId = String(++generation).repeat(64); live.add(currentId);
         return { id, context, name, dockerId: currentId, recovered: false };

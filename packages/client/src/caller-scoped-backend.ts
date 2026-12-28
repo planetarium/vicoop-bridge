@@ -1,3 +1,5 @@
+import { listenCallerAdmin } from './caller-runtime-control.js';
+import type { RemovalReason } from './caller-runtime-store.js';
 import { managedDelivery } from './managed-files.js';
 import { cancelRuntime, cancellationSource, observeCancellation } from './runtime-cancellation.js';
 import { callerFailureDiagnostic } from './caller-runtime-diagnostics.js';
@@ -50,6 +52,12 @@ export class CallerScopedBackend implements Backend {
   private active = new Set<Promise<void>>();
   private controllers = new Set<AbortController>();
   private pending = 0;
+  private waitingAdmission = 0;
+  private maintenance = Promise.resolve();
+  private removing = new Set<string>();
+  private expiry?: NodeJS.Timeout;
+  private closeAdmin?: () => Promise<void>;
+  private capacityLevel = '';
   private stopped = false;
   private readonly scheduler?: CallerExecutionScheduler;
   constructor(
@@ -65,6 +73,94 @@ export class CallerScopedBackend implements Backend {
   async initialize(): Promise<void> {
     for (const id of await this.pool.initialize())
       this.entries.set(id, this.entry(true));
+    this.warnCapacity();
+    this.scheduleExpiry();
+  }
+  async startAdministration(): Promise<void> {
+    this.closeAdmin = await listenCallerAdmin(this.pool.store.directory, this.agentId, this.pool.kind,
+      () => this.list(), id => this.removeIdle(id));
+  }
+  async list() {
+    const records = await this.pool.store.records();
+    return { namespace: this.pool.store.namespace, retainedScopes: records.length, maxScopes: this.pool.options.maxScopes,
+      preparations: await this.pool.store.preparations(),
+      scopes: await Promise.all(records.map(async record => ({
+        ...record, ...await this.pool.describe(record.id), preparation: await this.pool.store.preparation(record.id),
+      }))) };
+  }
+  private warnCapacity() {
+    const retained = [...this.entries.values()].filter(entry => entry.retained).length;
+    const max = this.pool.options.maxScopes;
+    const level = retained >= max ? 'full' : retained >= Math.ceil(max * 0.8) ? 'near' : '';
+    if (level && level !== this.capacityLevel)
+      console.warn('Caller scope capacity:', JSON.stringify({ level, retainedScopes: retained, maxScopes: max }));
+    this.capacityLevel = level;
+  }
+  private markRetained(entry: Entry) {
+    if (entry.retained) return;
+    entry.retained = true;
+    this.warnCapacity();
+  }
+  private serialize<T>(operation: () => Promise<T>): Promise<T> {
+    const work = this.maintenance.then(operation);
+    this.maintenance = work.then(() => {}, () => {});
+    return work;
+  }
+  private eligible(id: string, entry: Entry) {
+    return !this.stopped && entry.retained && !entry.users && !entry.quarantined &&
+      !entry.failedContexts.size && this.pool.store.removable(id);
+  }
+  private candidates(minIdleMs: number) {
+    const cutoff = Date.now() - minIdleMs;
+    return [...this.entries].filter(([id, entry]) => this.eligible(id, entry))
+      .map(([id]) => ({ id, used: this.pool.store.lastUsed(id) }))
+      .filter((row): row is { id: string; used: number } => row.used !== null && row.used <= cutoff)
+      .sort((a, b) => a.used - b.used || a.id.localeCompare(b.id));
+  }
+  async removeIdle(id: string): Promise<void> {
+    return this.serialize(() => this.removeEligible(id, 'operator'));
+  }
+  private async removeEligible(id: string, reason: RemovalReason): Promise<void> {
+    const entry = this.entries.get(id);
+    if (!entry || !this.eligible(id, entry)) throw new Error('Scope busy or incomplete');
+    // Install the barrier before awaiting any I/O. Later requests wait for a fresh admission.
+    this.removing.add(id);
+    this.cancelIdle(entry);
+    try {
+      await entry.tail;
+      if (!this.eligible(id, entry)) throw new Error('Scope busy or incomplete');
+      await this.pool.validateRetainedStorage(id);
+      for (const worker of [...entry.contextWorkers.values(), ...(entry.worker ? [entry.worker] : [])]) {
+        if (!worker.healthy()) throw new Error('Caller cleanup uncertain');
+        worker.backend.stop?.();
+        worker.close();
+        await within(worker.settle(), 15000);
+      }
+      await this.pool.store.beginRemoval(id, reason);
+      await this.pool.remove(id, true, reason);
+      this.entries.delete(id);
+      this.warnCapacity();
+    } catch (error) {
+      entry.quarantined = true;
+      console.warn('Caller scope removal unconfirmed:', JSON.stringify({ scope: id, reason }));
+      throw error;
+    } finally { this.removing.delete(id); }
+  }
+  private scheduleExpiry() {
+    const timeout = this.pool.options.retention?.expireAfterMs;
+    if (!timeout || this.stopped) return;
+    this.expiry = setTimeout(() => {
+      void this.serialize(async () => {
+        for (const { id } of this.candidates(timeout)) {
+          const entry = this.entries.get(id);
+          const used = this.pool.store.lastUsed(id);
+          if (entry && used !== null && Date.now() - used >= timeout && this.eligible(id, entry)) {
+            try { await this.removeEligible(id, 'expired'); } catch { /* Charged until recovery. */ }
+          }
+        }
+      }).finally(() => this.scheduleExpiry()).catch(() => {});
+    }, Math.min(timeout, 60_000));
+    this.expiry.unref();
   }
   private entry(recovered = false): Entry {
     return {
@@ -259,6 +355,35 @@ export class CallerScopedBackend implements Backend {
       this.fail(task, emit, 'runtime_stopped', 'Caller runtime stopped');
       return;
     }
+    const opts = this.pool.options;
+    if (this.removing.has(id) || (!this.entries.has(id) && this.entries.size >= opts.maxScopes && opts.retention?.evictWhenFull)) {
+      if (this.waitingAdmission >= opts.queueLimit + 1) {
+        this.fail(task, emit, 'runtime_capacity', 'Caller admission queue full');
+        return;
+      }
+      this.waitingAdmission++;
+      try {
+        const admitted = await this.serialize(async () => {
+          if (!this.stopped && !signal.aborted && !this.entries.has(id) && this.entries.size >= opts.maxScopes && opts.retention?.evictWhenFull) {
+            const victim = this.candidates(opts.retention.minIdleMs)[0];
+            if (victim) {
+              try { await this.removeEligible(victim.id, 'capacity'); } catch { /* Capacity stays charged. */ }
+            }
+          }
+          // Reserve the entry and increment its user count inside the admission barrier.
+          return { work: this.runAdmitted(id, task, emit, signal) };
+        });
+        return admitted.work;
+      } finally { this.waitingAdmission--; }
+    }
+    return this.runAdmitted(id, task, emit, signal);
+  }
+  private async runAdmitted(id: string, task: TaskAssignFrame, emit: Emit, signal: AbortSignal): Promise<void> {
+    if (this.stopped || signal.aborted) {
+      this.fail(task, emit, 'runtime_stopped', 'Caller runtime stopped');
+      return;
+    }
+    this.pool.store.touch(id);
     if (this.scheduler) return this.executeConcurrent(id, task, emit, signal);
     const opts = this.pool.options;
     if (this.pending >= opts.maxScopes + opts.queueLimit) {
@@ -352,7 +477,7 @@ export class CallerScopedBackend implements Backend {
         id,
         controller.signal,
         task.executionScope!.principalId,
-        () => { entry.retained = true; }, // Only a committed reservation consumes retained capacity.
+        () => this.markRetained(entry), // Only a committed reservation consumes retained capacity.
         () => { acquired = true; }, // Mutations require cleanup even if acquisition fails.
       );
       acquired = true;
@@ -378,7 +503,8 @@ export class CallerScopedBackend implements Backend {
         } });
         resuming = false;
       }
-      if (entry.recovered && !entry.contexts.has(context)) {
+      if (this.pool.store.workspaceReset(id)) this.notifyReset(id, task, emit);
+      else if (entry.recovered && !entry.contexts.has(context)) {
         emit({
           type: 'task.status',
           taskId: task.taskId,
@@ -601,14 +727,15 @@ export class CallerScopedBackend implements Backend {
       phase = 'allocation';
       acquired = true; // Persisted context intent determines what cleanup may touch.
       const container = await this.pool.acquireContext(id, context, controller.signal,
-        task.executionScope!.principalId, () => { entry.retained = true; });
+        task.executionScope!.principalId, () => this.markRetained(entry));
       controller.signal.throwIfAborted();
       phase = 'backend-initialization';
       worker = entry.contextWorkers.get(context);
       if (!worker) {
         worker = await this.factory(container, controller.signal);
         entry.contextWorkers.set(context, worker);
-        emit({ type: 'task.status', taskId: task.taskId,
+        if (this.pool.store.workspaceReset(id)) this.notifyReset(id, task, emit);
+        else emit({ type: 'task.status', taskId: task.taskId,
           status: { state: 'working', timestamp: new Date().toISOString() },
           metadata: { 'vicoop.runtime': { workspaceMode: 'context', workspaceRestored: container.recovered,
             conversationReset: entry.recovered || entry.contexts.has(context), legacyWorkspace: '/caller-workspace' } } });
@@ -683,13 +810,24 @@ export class CallerScopedBackend implements Backend {
       if (!entry.failedContexts.has(context)) release?.();
     }
   }
+  holdFileDelivery(id: string, execution: string) { this.pool.store.holdFileDelivery(id, execution); }
+  confirmFileDelivery(id: string, execution: string) { this.pool.store.confirmFileDelivery(id, execution); }
+  private notifyReset(id: string, task: TaskAssignFrame, emit: Emit) {
+    emit({ type: 'task.status', taskId: task.taskId,
+      status: { state: 'working', timestamp: new Date().toISOString() },
+      metadata: { 'vicoop.runtime': { workspaceReset: true, workspaceRestored: false, conversationReset: true } } });
+    this.pool.store.acknowledgeReset(id);
+  }
   stop() {
     this.stopped = true;
+    clearTimeout(this.expiry);
     for (const entry of this.entries.values()) this.cancelIdle(entry);
     for (const controller of this.controllers) cancelRuntime(controller, 'runtime_stop');
   }
   async close(): Promise<void> {
     this.stop();
+    await this.closeAdmin?.();
+    await this.maintenance;
     await Promise.allSettled([...this.active]);
     for (const entry of this.entries.values()) {
       for (const worker of entry.contextWorkers.values()) {
