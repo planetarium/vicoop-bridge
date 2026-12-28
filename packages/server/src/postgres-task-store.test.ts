@@ -1046,8 +1046,14 @@ test('a carried-over write keeps an absent artifacts key absent', { skip: !hasDb
     await ensureSchema(sql);
     const task = await store.createTask({});
     taskId = task.id;
+    await store.updateTask(task.id, { status: { state: TaskState.INPUT_REQUIRED },
+      metadata: { 'vicoop.runtime': { workspaceReset: true }, keep: 'other metadata' } });
     const writer: ExecutionWriter = { message: true };
     await executionWriter.run(writer, () => store.markExecution(task.id, 'exec-1', []));
+    const resumed = await store.getTask(task.id);
+    assert.equal(resumed?.status.state, TaskState.WORKING);
+    assert.equal(resumed?.metadata?.['vicoop.runtime'], undefined);
+    assert.equal(resumed?.metadata?.keep, 'other metadata');
     for (const state of [TaskState.WORKING, TaskState.WORKING, TaskState.COMPLETED]) {
       const result = await executionWriter.run(writer, () => store.updateTask(task.id, { status: { state } }));
       assert.equal(result.artifacts, undefined);

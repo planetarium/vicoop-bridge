@@ -44,7 +44,7 @@ import {
   serializeCallerContext,
 } from './caller-context.js';
 import {
-  EXECUTION_MARKER_KEY, markMessageRequest, noteArtifactsChanged, supportsExecutionMarking, withExecutionMarker,
+  EXECUTION_MARKER_KEY, markMessageRequest, noteArtifactsChanged, supportsExecutionMarking, dispatchMetadata,
 } from './execution-marker.js';
 import { ArtifactResidencyGate, sharedArtifactIngestGate } from './artifact-ingest-gate.js';
 import {
@@ -797,14 +797,9 @@ export class WSForwardingExecutor extends AgentExecutor {
         }
         return false;
       }
-      task.metadata = withExecutionMarker(task.metadata as Record<string, unknown> | undefined, executionId);
-      if (executionId !== undefined) {
-        delete task.artifacts;
-        if ((task.metadata?.['vicoop.runtime'] as { workspaceReset?: boolean })?.workspaceReset === true) {
-          delete task.metadata!['vicoop.runtime'];
-          resetMetadataChanged = true;
-        }
-      }
+      resetMetadataChanged = (task.metadata?.['vicoop.runtime'] as { workspaceReset?: boolean })?.workspaceReset === true;
+      task.metadata = dispatchMetadata(task.metadata, executionId);
+      if (executionId !== undefined) delete task.artifacts;
       this.abortControllers.set(taskId, ac);
       task.history = history;
       if (operationNames?.length && admittedRevision !== undefined && grantKey) {
@@ -1252,7 +1247,9 @@ export class WSForwardingExecutor extends AgentExecutor {
           if (accumulatedArtifacts.length > 0) {
             task.artifacts = taskArtifacts(priorArtifacts, accumulatedArtifacts);
           }
-          if (receipt && terminal.status.message === event.status.message)
+          // Settlement may copy the message to attach payment metadata while
+          // retaining its file parts; a replacement failure has different parts.
+          if (receipt && event.status.message && terminal.status.message?.parts === event.status.message.parts)
             await storeOutput(receipt, { status: task.status, history, ...metadataUpdate });
           yield withOrigin(terminal);
           break;
@@ -1267,10 +1264,10 @@ export class WSForwardingExecutor extends AgentExecutor {
         else if ((previousState === TaskState.AUTH_REQUIRED) !== (event.status.state === TaskState.AUTH_REQUIRED)) {
           // Approval can suspend all further frames. A failed transition must
           // surface even if there will be no later checkpoint to retry it.
-          await this.persistTask(taskId, { ...pending, status: task.status, history });
+          await this.persistTask(taskId, { ...pending, status: task.status, history, ...metadataUpdate });
           pending = {};
         } else if (polling) {
-          await checkpoint({ status: task.status, history }, event.final ||
+          await checkpoint({ status: task.status, history, ...metadataUpdate }, event.final ||
             previousState !== event.status.state || event.status.state !== TaskState.WORKING);
         }
         yield withOrigin(event);

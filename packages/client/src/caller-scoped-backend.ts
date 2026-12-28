@@ -803,16 +803,17 @@ export class CallerScopedBackend implements Backend {
       controller.signal.throwIfAborted();
       phase = 'backend-initialization';
       worker = entry.contextWorkers.get(context);
-      const reset = this.pool.store.workspaceReset(id);
+      const created = !worker;
       if (!worker) {
         worker = await this.factory(container, controller.signal);
         entry.contextWorkers.set(context, worker);
-        if (!reset) emit({ type: 'task.status', taskId: task.taskId,
-          status: { state: 'working', timestamp: new Date().toISOString() },
-          metadata: { 'vicoop.runtime': { workspaceMode: 'context', workspaceRestored: container.recovered,
-            conversationReset: entry.recovered || entry.contexts.has(context), legacyWorkspace: '/caller-workspace' } } });
       }
-      if (reset) this.notifyReset(id, task, emit);
+      // A sibling may have acknowledged the reset while the factory was waiting.
+      if (this.pool.store.workspaceReset(id)) this.notifyReset(id, task, emit);
+      else if (created) emit({ type: 'task.status', taskId: task.taskId,
+        status: { state: 'working', timestamp: new Date().toISOString() },
+        metadata: { 'vicoop.runtime': { workspaceMode: 'context', workspaceRestored: container.recovered,
+          conversationReset: entry.recovered || entry.contexts.has(context), legacyWorkspace: '/caller-workspace' } } });
       worker.bindContainer?.(container);
       entry.contexts.add(context);
       phase = 'execution';

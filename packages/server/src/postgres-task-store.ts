@@ -24,7 +24,7 @@ import type { Sql, SqlExecutor } from './db.js';
 import { PUBLIC_TASK_PROFILE, type TaskListAccess } from './task-access.js';
 import { logEvent, truncate } from './log.js';
 import { IDENTITY_VC_PRESENTED_METADATA_KEY } from './identity-vc/types.js';
-import { executionMarker, executionWriter, withExecutionMarker, type ExecutionMark } from './execution-marker.js';
+import { dispatchMetadata, executionMarker, executionWriter, withExecutionMarker, type ExecutionMark } from './execution-marker.js';
 
 const MAX_CONTEXT_TASKS = 10;
 
@@ -724,7 +724,7 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
         ...rest,
         ...(executionId === undefined && prior !== undefined ? { artifacts: prior } : {}),
         status: { state: TaskState.WORKING, timestamp: new Date().toISOString() },
-        metadata: withExecutionMarker(locked.task.metadata as Record<string, unknown> | undefined, executionId),
+        metadata: dispatchMetadata(locked.task.metadata, executionId),
       }, sql);
       await sql`UPDATE infra.a2a_tasks SET dispatch_id = ${dispatchId} WHERE task_id = ${taskId}`;
       return undefined;

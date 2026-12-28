@@ -2004,3 +2004,28 @@ test('stored file receipts survive later task failure; a continued task clears a
   assert.equal(result.artifacts?.[0].artifactId, 'file');
   assert.ok(sent.map(frame => parseDownFrame(frame)).some(frame => frame.type === 'task.ack' && frame.storedOutput?.id === id));
 });
+
+test('settled payment receipts preserve the stored-output confirmation for terminal files', async () => {
+  const { ws, sent } = makeWsCapture();
+  const registry = new Registry();
+  registry.registerAgent({ agentId: 'agent', clientId: 'client', ownerPrincipal: 'owner',
+    protocolCapabilities: ['caller-runtime-v1', EXECUTION_SCOPE_V1_CAPABILITY, CALLER_CONTEXT_V2_CAPABILITY, TASK_REPLAY_CAPABILITY],
+    agentCard: makeAgentCard(), allowedCallers: [], ws, connectedAt: 0 });
+  const executor = new WSForwardingExecutor('agent', registry, noopTaskStore());
+  Object.assign(executor, { currentGate: () => ({
+    open: async () => ({ kind: 'proceed', settlement: { mode: 'settled', metadata: { payment: 'paid' } } }),
+    authorizeDelivery: async () => undefined, clear: async () => {},
+  }) });
+  const task = { id: 'paid-file', contextId: 'ctx', status: { state: TaskState.SUBMITTED } } as Task;
+  const run = executor.execute(task, { messageId: 'in', role: 'user', parts: [{ text: 'work' }],
+    metadata: { _principalId: 'apikey:alice' } });
+  for (let i = 0; !registry.getBinding(task.id) && i < 100; i++) await delay(1);
+  const binding = registry.getBinding(task.id)!;
+  const id = randomUUID();
+  binding.sink.pushStatus({ taskId: task.id, contextId: 'ctx', final: true, status: {
+    state: TaskState.COMPLETED, message: { messageId: 'file', role: 'agent', parts: [{ raw: 'YQ==' }] },
+  } }, { seq: 0, id });
+  binding.sink.finish();
+  assert.equal((await run).status.message?.metadata?.payment, 'paid');
+  assert.ok(sent.map(frame => parseDownFrame(frame)).some(frame => frame.type === 'task.ack' && frame.storedOutput?.id === id));
+});

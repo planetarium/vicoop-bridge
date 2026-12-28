@@ -32,6 +32,15 @@ export function withExecutionMarker(
   return Object.keys(rest).length > 0 ? rest : undefined;
 }
 
+// Reset notices describe a specific execution. Clear a previous turn's notice
+// in the same write that publishes the new dispatch to polling clients.
+export function dispatchMetadata(metadata: Record<string, unknown> | undefined, executionId: string | undefined) {
+  const next = withExecutionMarker(metadata, executionId);
+  if (next && (next['vicoop.runtime'] as { workspaceReset?: boolean })?.workspaceReset === true)
+    delete next['vicoop.runtime'];
+  return next;
+}
+
 // Request-scoped dispatch state. Each agent A2A request runs inside its own
 // holder (http.tsx). Requests without a holder (admin, maintenance) and
 // non-message requests (tasks/cancel, tasks/get) are not guarded.

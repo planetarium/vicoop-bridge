@@ -14,7 +14,7 @@ function task(taskId: string, contextId = taskId, principalId = 'alice'): TaskAs
     caller: { version: 2, principal: { id: principalId }, attestations: [] },
     message: { role: 'user', messageId: taskId, parts: [{ kind: 'text', text: taskId }] } } as TaskAssignFrame;
 }
-function fixture(kind: 'claude' | 'codex', overrides = {}) {
+function fixture(kind: 'claude' | 'codex', overrides = {}, beforeFactory?: () => Promise<void>) {
   const started: string[] = [], stopped: string[] = [], closed: string[] = [];
   const gates = new Map<string, ReturnType<typeof gate>>();
   const cleanup = new Map<string, ReturnType<typeof gate>>();
@@ -28,6 +28,7 @@ function fixture(kind: 'claude' | 'codex', overrides = {}) {
     stopContext: async (_id: string, context: string) => { stopped.push(context); },
   } as unknown as DockerCallerRuntimePool;
   const backend = new CallerScopedBackend('agent', pool, async container => {
+    if (beforeFactory) await beforeFactory();
     let current: string | undefined;
     const worker: CallerWorker = { backend: { name: kind, async handle(t, emit) {
       current = t.taskId;
@@ -262,5 +263,27 @@ test('a returning caller spends one queue deadline across removal and scheduler 
   assert.match(JSON.stringify(returning.frames), /runtime_queue_timeout/);
   hold.resolve();
   await occupying.done;
+  await f.backend.close();
+});
+
+test('a reset receipt cleared by a sibling during worker construction cannot fail the slower request', async () => {
+  const waiting = gate(), resume = gate();
+  let first = true, pending = true;
+  const f = fixture('codex', {}, async () => {
+    if (first) { first = false; waiting.resolve(); await resume.promise; }
+  });
+  Object.assign(f.pool.store, { workspaceReset: () => pending, resetReceipt: () => {
+    assert.ok(pending, 'the sibling already confirmed this receipt');
+    return '5e3cfb2a-27a0-4cb8-8216-b4c41505c12a';
+  } });
+  const slow = f.run(task('slow'));
+  await waiting.promise;
+  const fast = f.run(task('fast'));
+  await fast.done;
+  assert.ok(fast.frames.some(frame => frame.type === 'task.status' && frame.callerOutputId));
+  pending = false;
+  resume.resolve();
+  await slow.done;
+  assert.equal(slow.frames.at(-1)?.type, 'task.complete');
   await f.backend.close();
 });
