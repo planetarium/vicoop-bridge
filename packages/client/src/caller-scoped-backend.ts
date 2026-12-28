@@ -388,6 +388,10 @@ export class CallerScopedBackend implements Backend {
       this.fail(task, emit, 'invalid_input', 'Unsupported container input or extension');
       return;
     }
+    if (!task.message.parts.some(part => part.kind === 'file' || (part.kind === 'text' && part.text.length > 0))) {
+      this.fail(task, emit, 'empty_prompt', 'No content in message');
+      return;
+    }
     if (!this.validAttachments(task)) {
       this.fail(task, emit, 'invalid_attachment', 'Invalid or unsupported container attachment');
       return;
@@ -623,7 +627,7 @@ export class CallerScopedBackend implements Backend {
       }
       controller.signal.throwIfAborted();
       const conversation = this.conversation(entry.worker.backend, id, context, task, emit, controller.signal);
-      const deferred = conversation && this.pool.store.restoreReceipt(id, undefined, context);
+      const deferred = conversation?.noticePending;
       if (deferred) resuming = false;
       if (resuming) {
         await this.pool.recordLifecycle(id, { lastResume: {
@@ -876,7 +880,7 @@ export class CallerScopedBackend implements Backend {
         entry.contextWorkers.set(context, worker);
       }
       const conversation = this.conversation(worker.backend, id, context, task, emit, controller.signal);
-      const deferred = conversation && this.pool.store.restoreReceipt(id, context, context);
+      const deferred = conversation?.noticePending;
       // A sibling may have acknowledged the reset while the factory was waiting.
       if (!deferred && !this.notifyWorkspace(id, task, emit, created, context) && created) emit({ type: 'task.status', taskId: task.taskId,
         status: { state: 'working', timestamp: new Date().toISOString() },
@@ -959,26 +963,30 @@ export class CallerScopedBackend implements Backend {
   }
   holdFileDelivery(id: string, execution: string) { return this.pool.store.holdFileDelivery(id, execution); }
   confirmStoredOutput(id: string, execution: string, receipt: string) { this.pool.store.confirmStoredOutput(id, execution, receipt); }
-  private conversation(backend: Backend, id: string, context: string, task: TaskAssignFrame, emit: Emit, signal: AbortSignal): (CallerConversation & { finish(): void }) | undefined {
-    if (!backend.nativeConversation || !this.pool.options.retention?.archive?.enabled) return;
+  private conversation(backend: Backend, id: string, context: string, task: TaskAssignFrame, emit: Emit, signal: AbortSignal): (CallerConversation & { noticePending: boolean; finish(): void }) | undefined {
+    if (!backend.nativeConversation) return;
+    const persist = this.pool.options.retention?.archive?.enabled;
     const store = this.pool.store;
     const layout = this.scheduler ? 'context' : 'shared';
     const workspaceContext = this.scheduler ? context : undefined;
+    const noticePending = !!store.restoreReceipt(id, workspaceContext, context) || store.workspaceReset(id);
+    if (!persist && !noticePending) return;
     let selected = false;
     // The admission lease serializes a context. Fence late callbacks after cancellation
     // so a stopped worker cannot modify a later allocation or deliver its notice.
     return {
-      restored: store.restoredConversation(id, context, layout),
-      clear() { signal.throwIfAborted(); store.setConversation(id, context, layout); },
-      save(binding) { signal.throwIfAborted(); store.setConversation(id, context, layout, binding); },
+      noticePending,
+      restored: persist ? store.restoredConversation(id, context, layout) : undefined,
+      clear() { signal.throwIfAborted(); if (persist) store.setConversation(id, context, layout); },
+      save(binding) { signal.throwIfAborted(); if (persist) store.setConversation(id, context, layout, binding); },
       selected: resumed => {
         signal.throwIfAborted();
         selected = true;
-        if (store.restoreReceipt(id, workspaceContext, context))
+        if (noticePending)
           this.notifyWorkspace(id, task, emit, !resumed, workspaceContext, context);
       },
       finish: () => {
-        if (!selected && store.restoreReceipt(id, workspaceContext, context))
+        if (!selected && noticePending)
           this.notifyWorkspace(id, task, emit, undefined, workspaceContext, context);
       },
     };
@@ -1000,12 +1008,13 @@ export class CallerScopedBackend implements Backend {
       return true;
     }
     if (!workspaceReset) return false;
-    emit({ type: 'task.status', taskId: task.taskId, callerOutputId: this.pool.store.resetReceipt(id),
+    emit({ type: 'task.status', taskId: task.taskId, callerOutputId: conversationReset === undefined ? randomUUID() : this.pool.store.resetReceipt(id),
       status: { state: 'working', timestamp: new Date().toISOString(), message: {
         role: 'agent', messageId: `${task.executionId}-workspace-reset`,
         parts: [{ kind: 'text', text: 'Your previous workspace was permanently removed. Files and conversation history from that workspace are unavailable.' }],
       } },
-      metadata: { 'vicoop.runtime': { workspaceReset: true, workspaceRestored: false, conversationReset } } });
+      metadata: { 'vicoop.runtime': { workspaceReset: true, workspaceRestored: false,
+        ...(conversationReset === undefined ? { conversationPending: true } : { conversationReset }) } } });
     return true;
   }
   stop() {

@@ -1274,3 +1274,15 @@ test('slow retention admission sends working heartbeats until the execution take
   t.mock.timers.tick(15000);
   assert.equal(frames.length, count);
 });
+
+test('empty requests cannot evict a charged caller', async t => {
+  const f = await retentionFixture(t, { maxScopes: 1, retention: { evictWhenFull: true, minIdleMs: 0 } });
+  await f.run();
+  const bob = task('bob');
+  for (const parts of [[], [{kind: 'text' as const, text: ''}]]) {
+    const frames = await f.run({ ...bob, message: { ...bob.message, parts } });
+    assert.match(JSON.stringify(frames.at(-1)), /empty_prompt/);
+  }
+  assert.deepEqual(f.stops, []);
+  assert.deepEqual(await f.store.scopes(), [scopeDigest('agent', 'alice')]);
+});

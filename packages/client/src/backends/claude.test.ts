@@ -7050,3 +7050,15 @@ test('a failed archived Claude resume never replays a turn after a model event o
     assert.ok(!JSON.stringify(result.frames).includes(nativeId));
   }
 });
+
+test('an empty successful subprocess exit cannot acknowledge an archived Claude session', async () => {
+  const { createHash, randomUUID } = await import('node:crypto');
+  const restored = { nativeId: randomUUID(), identity: createHash('sha256').update('').digest('hex') };
+  const fake = makeFakeSpawn(child => setImmediate(() => child.finish(0)));
+  const result = collect();
+  await createClaudeBackend({spawn: fake.spawn}).handle(assign('follow-up'), result.emit, NEVER, {
+    restored, clear() { assert.fail(); }, save() { assert.fail(); }, selected() { assert.fail(); },
+  });
+  assert.equal(result.frames.find(f => f.type === 'task.fail')?.error.code, 'session_unconfirmed');
+  assert.ok(!result.frames.some(f => f.type === 'task.complete'));
+});

@@ -3149,7 +3149,7 @@ export function createClaudeBackend(
       const controlRequests = new Map<string, AbortController>();
       let eventCount = 0;
       let missingResume = false;
-      let initSession: unknown;
+      let confirmedSession = false;
       const handleEvent = (evt: StreamEvent): void => {
         eventCount++;
         if (archived && evt.type === 'result') {
@@ -3222,7 +3222,7 @@ export function createClaudeBackend(
             if (normalised.length > 0) initModel = normalised;
           }
           const evtSessionId = (evt as { session_id?: unknown }).session_id;
-          initSession = evtSessionId;
+          confirmedSession = evtSessionId === sessionId;
           // …and say it out loud (#457) — on a normal task this is the only
           // record of what served it. Fires per SPAWN, not per task: the
           // narrated-tool-call retry re-spawns and re-attaches these handlers,
@@ -3426,6 +3426,7 @@ export function createClaudeBackend(
           return;
         }
         if (evt.type === 'result') {
+          if (evt.is_error !== true && (evt as { session_id?: unknown }).session_id === sessionId) confirmedSession = true;
           if (typeof evt.result === 'string' && !emittedAskUserQuestion) finalText = evt.result;
           if (evt.terminal_reason === 'completed') sawCompletedResult = true;
           if (evt.is_error === true) {
@@ -3772,7 +3773,7 @@ export function createClaudeBackend(
         sessions.delete(task.contextId);
         return this.handle(task, rawEmit, signal, { ...conversation!, restored: undefined });
       }
-      if (isResume && initSession === sessionId) conversation?.selected(true);
+      if (isResume && confirmedSession) conversation?.selected(true);
       if (exit.error) {
         rollbackFreshSession();
         await closeCallerToolsMcp();
@@ -3816,7 +3817,7 @@ export function createClaudeBackend(
           !aborted
         );
 
-      if (exit.code !== 0 && !treatExitAsSuccess) {
+      if ((exit.code !== 0 && !treatExitAsSuccess) || (conversation && sawErrorResult && !capturedToolCall)) {
         rollbackFreshSession();
         // stdout is the raw stream-json (tool_use and can_use_tool inputs) and
         // stderr can echo commands or paths: with remote approvals keep both in
@@ -3879,13 +3880,18 @@ export function createClaudeBackend(
         return;
       }
 
-      if (sessionReuseEligible && (initSession === undefined || initSession === sessionId))
-        conversation?.save({ nativeId: sessionId, identity });
-      else if (sessionReuseEligible && conversation) {
-        sessions.delete(task.contextId);
-        conversation.clear();
+      if (conversation && sessionReuseEligible) {
+        if (!confirmedSession) {
+          // A clean process exit alone proves neither session selection nor
+          // turn execution. Preserve a restored binding and never replay input.
+          rollbackFreshSession();
+          emit({ type: 'task.fail', taskId: task.taskId, error: {
+            code: 'session_unconfirmed', message: 'Claude did not confirm the requested conversation.',
+          } });
+          return;
+        }
+        conversation.save({ nativeId: sessionId, identity });
       }
-      if (isResume && initSession !== sessionId) conversation?.selected(initSession === undefined);
       if (pendingInputRequest !== null) {
         emit({
           type: 'task.complete',

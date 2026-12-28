@@ -341,8 +341,10 @@ async function exerciseConversation(kind: 'claude' | 'codex', runtime: CallerRun
     ...(kind === 'codex' ? { concurrency: { perCaller: 2 } } : {}),
     retention: { evictWhenFull: true, minIdleMs: 0, ...(!live && kind === 'claude' ? { expireAfterMs: 4_000 } : {}),
       archive: { enabled: true, maxStorageMiB: 256 } } });
-  const start = () => createCallerRuntime({ kind, agentId, config,
-    claude: { model: 'haiku', settings: { sandbox: { failIfUnavailable: false } } } });
+  let clockOffset = 0;
+  const now = () => Date.now() + clockOffset;
+  const start = () => createCallerRuntime({ kind, agentId, config, codex: { now },
+    claude: { now, model: 'haiku', settings: { sandbox: { failIfUnavailable: false } } } });
   let backend = await start();
   const request = async (principalId: string, contextId: string, text: string) => {
     const id = scopeDigest(agentId, principalId);
@@ -398,7 +400,16 @@ async function exerciseConversation(kind: 'claude' | 'codex', runtime: CallerRun
       backend.confirmStoredOutput(fresh.id, restored.executionId, restored.notice!.callerOutputId!);
       assert.ok(backend.pool.store.restoreReceipt(fresh.id), 'stale receipt cannot consume the next generation');
       await backend.removeIdle(fresh.id);
-      assert.equal((await request('alice', 'same', recall)).answer, 'EMPTY');
+      const reset = await request('alice', 'same', remember(sibling));
+      assert.deepEqual(reset.notice?.metadata?.['vicoop.runtime'],
+        { workspaceReset: true, workspaceRestored: false, conversationReset: true });
+      // The receipt is undelivered. Advance only the native session clock,
+      // leaving the same warm caller worker in place for the repeat notice.
+      clockOffset += 2 * 60 * 60 * 1000;
+      const expired = await request('alice', 'same', recall);
+      assert.equal(expired.answer, 'EMPTY');
+      assert.deepEqual(expired.notice?.metadata?.['vicoop.runtime'],
+        { workspaceReset: true, workspaceRestored: false, conversationReset: true });
     }
   } finally {
     for (const principal of ['alice', 'bob']) {

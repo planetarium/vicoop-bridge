@@ -119,3 +119,25 @@ test('verified archive is the only generation eligible for restore, expiry or co
   assert.equal(store.purgePending(id), false);
   assert.deepEqual(await readdir(join(dir, 'archives')), []);
 });
+
+test('legacy and unusable session records restore workspace registrations without a native binding', async t => {
+  const { openCallerDatabase } = await import('./caller-runtime-sqlite.js');
+  const dir = await mkdtemp(join(tmpdir(), 'caller-legacy-archive-'));
+  const store = new CallerRuntimeStore(dir, 'agent');
+  await store.lock();
+  t.after(async () => { await store.unlock(); await rm(dir, { recursive: true, force: true }); });
+  const id = scopeDigest('agent', 'alice'), context = 'd'.repeat(64);
+  for (const conversations of [undefined, [{ context, layout: 'context', binding: { nativeId: '../invalid', identity: '0'.repeat(64) } }]]) {
+    const record = { id, principalId: 'alice', kind: 'claude', namespace: store.namespace, generation: randomUUID(),
+      uuid: randomUUID(), pool: 'pool', bytes: 1048576, digest: 'a'.repeat(64), expires: Date.now() + 60000,
+      contexts: [context], conversations };
+    const db = await openCallerDatabase(join(dir, 'state.sqlite'));
+    try { db.prepare('INSERT INTO scope_archives VALUES (?,?)').run(id, JSON.stringify(record)); } finally { db.close(); }
+    await store.reserve(id, 'claude', 'alice');
+    store.completeRestore(store.archive(id)!);
+    assert.equal(await store.contextReady(id, context), true);
+    assert.equal(store.restoredConversation(id, context, 'context'), undefined);
+    assert.equal(store.restoreReceipt(id, context, context)?.workspaceRestored, true);
+    await store.forget(id);
+  }
+});

@@ -39,7 +39,8 @@ export function workspaceNotice(metadata: Record<string, unknown> | undefined) {
     return { archiveRestored: true, workspaceRestored: runtime.workspaceRestored === true,
       ...(runtime.conversationPending === true ? { conversationPending: true } : { conversationReset: runtime.conversationReset !== false }),
       ...(runtime.workspaceReset === true ? { workspaceReset: true } : {}) };
-  if (runtime?.workspaceReset === true) return { workspaceReset: true, workspaceRestored: false, conversationReset: runtime.conversationReset !== false };
+  if (runtime?.workspaceReset === true) return { workspaceReset: true, workspaceRestored: false,
+    ...(runtime.conversationPending === true ? { conversationPending: true } : { conversationReset: runtime.conversationReset !== false }) };
 }
 // Notices describe a specific execution. Clear the previous turn's notice in
 // the same write that publishes the new dispatch to polling clients.

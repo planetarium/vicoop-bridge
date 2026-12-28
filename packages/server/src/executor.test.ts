@@ -1948,6 +1948,7 @@ for (const runtime of [
   { archiveRestored: true, workspaceRestored: true, conversationPending: true },
   { archiveRestored: true, workspaceRestored: false, conversationReset: false },
   { workspaceReset: true, workspaceRestored: false, conversationReset: false },
+  { workspaceReset: true, workspaceRestored: false, conversationPending: true },
   { workspaceReset: true, archiveRestored: true, workspaceRestored: true, conversationReset: true },
 ]) test(`blocking send retains workspace notice ${Object.keys(runtime)[0]} and confirms successful storage`, async () => {
   for (const fails of [false, true]) {
