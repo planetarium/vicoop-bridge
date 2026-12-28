@@ -511,7 +511,7 @@ backup at its recorded location with private permissions, restore compatible
 configuration, free disk space if necessary, then restart and retry. The
 daemon collects retired and interrupted staging files from its journal.
 Unknown files are never adopted and count against the archive budget.
-The first committed archive upgrades the manifest to version 10. A binary
+Staging the first archive upgrades the manifest to version 10. A binary
 rollback requires a compatible offline snapshot. Local archives share the
 host's failure domain and expire by design.
 

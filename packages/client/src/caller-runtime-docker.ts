@@ -5,7 +5,7 @@ import { CallerStorage, CallerStorageHelperUnconfirmedError } from './caller-sto
 import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { CommandExecutionError, runDockerCommand, type AsyncDockerRun } from './docker-command.js';
-import { CallerRuntimeStore, scopeDigest, type CallerRuntimeLifecycle } from './caller-runtime-store.js';
+import { CallerContextCapacityError, CallerRuntimeStore, scopeDigest, type CallerRuntimeLifecycle } from './caller-runtime-store.js';
 import { brokerFirewallScript } from './execution-runtime-boundary.js';
 import { providerEnvironmentCheck } from './provider-environment.js';
 import { assertCallerRuntimeBackend, type CallerRuntimeOptions } from './caller-runtime-config.js';
@@ -566,12 +566,13 @@ export class DockerCallerRuntimePool {
     principalId?: string,
     onReserved?: () => void,
     onMutation?: () => void,
+    context?: string,
   ): Promise<CallerContainer> {
     if ((await this.store.preparation(id))?.ready === false)
       throw new CallerEnvironmentPendingError();
-    return this.acquireContainer(id, signal, principalId, onReserved, onMutation);
+    return this.acquireContainer(id, signal, principalId, onReserved, onMutation, false, context);
   }
-  async preflightArchive(id: string, principalId?: string, signal?: AbortSignal) {
+  async preflightArchive(id: string, principalId?: string, signal?: AbortSignal, context?: string) {
     this.store.expireArchive(id, Date.now());
     const a = this.store.archive(id);
     if (!a) return;
@@ -579,6 +580,8 @@ export class DockerCallerRuntimePool {
         a.pool !== this.options.fixedImageStorage?.poolVolume || a.bytes !== this.options.storageMiB * 1048576 ||
         (a.contexts.length && !this.options.concurrency) || a.contexts.length > this.options.maxContexts)
       throw new CallerArchiveUnavailableError();
+    if (context && a.contexts.length >= this.options.maxContexts && !a.contexts.includes(context))
+      throw new CallerContextCapacityError();
     try { await this.archives.verify(a, signal); }
     catch (error) { signal?.throwIfAborted(); throw new CallerArchiveUnavailableError(error); }
     return a;
@@ -590,6 +593,7 @@ export class DockerCallerRuntimePool {
     onReserved?: () => void,
     onMutation?: () => void,
     recoverIncomplete = false,
+    context?: string,
   ): Promise<CallerContainer> {
     if (!this.locked) throw new Error('caller pool is not initialized');
     if (this.offline) throw new Error('offline administration cannot acquire callers');
@@ -603,7 +607,7 @@ export class DockerCallerRuntimePool {
     await this.validateSharedBinds(signal);
     const name = this.name(id);
     if (this.store.removal(id)) throw new Error('caller removal must finish first');
-    const expectedArchive = await this.preflightArchive(id, principalId, signal);
+    const expectedArchive = await this.preflightArchive(id, principalId, signal, context);
     const fresh = await this.store.reserve(id, this.kind, principalId, true); // reserve before the first Docker mutation
     const archive = this.store.archive(id);
     if (archive?.generation !== expectedArchive?.generation) {
@@ -669,6 +673,7 @@ export class DockerCallerRuntimePool {
         if (!(await this.volumeExists(id, 'storage', signal))) throw new CallerStorageMissingError();
         await this.validateVolumeConsumers(`${name}-storage`, undefined, signal);
         this.store.completeRestore(archive);
+        await this.archives.unlink(archive.generation);
       }
       if (!fresh && !recoverIncomplete && !(await this.store.allocationComplete(id)))
         throw new CallerAllocationIncompleteError();
@@ -785,7 +790,7 @@ export class DockerCallerRuntimePool {
       if (!this.preparedScopes.has(id)) {
         let mutated = false;
         try {
-          const scope = await this.acquire(id, signal, principalId, onReserved, () => { mutated = true; });
+          const scope = await this.acquire(id, signal, principalId, onReserved, () => { mutated = true; }, context);
           archiveRestored = !!scope.archiveRestored;
           await this.stop(id);
           this.preparedScopes.add(id);
@@ -944,11 +949,10 @@ export class DockerCallerRuntimePool {
   }
   // Both administration paths hold the same exclusive state owner lock.
   async purgeDormantArchive(id: string) {
-    const archive = this.store.archive(id);
-    if (!archive || (await this.store.scopes()).includes(id)) throw new Error('archive is in use');
-    this.store.discardArchive(id);
-    if (await this.store.preparation(id)) await this.store.cancelUnallocatedPreparation(id);
-    await this.archives.unlink(archive.generation);
+    // Retire restore authority and preparation together. A crash during
+    // physical purge leaves only journaled files for startup collection.
+    this.store.retireDormantArchive(id);
+    await this.archives.purgeFiles(id);
   }
   async remove(id: string, deleteData: boolean, reason: RemovalReason = 'operator'): Promise<void> {
     if (!this.locked) throw new Error('caller pool is not initialized');
@@ -1014,9 +1018,9 @@ export class DockerCallerRuntimePool {
   private async finishRemoval(id: string): Promise<void> {
     const reason = this.store.removal(id);
     const archive = this.store.archive(id);
-    if (archive && reason === 'operator') {
-      await this.archives.unlink(archive.generation);
-      this.store.discardArchive(id);
+    if (reason === 'operator') {
+      await this.archives.purgeFiles(id);
+      if (archive) this.store.discardArchive(id);
     }
     // Log before the final commit so even a crash at the commit boundary is auditable.
     console.warn('Caller scope removal:', JSON.stringify({ scope: id, reason, resources: 'absent' }));

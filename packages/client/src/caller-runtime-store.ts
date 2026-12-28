@@ -397,11 +397,13 @@ export class CallerRuntimeStore {
     return this.db().prepare('SELECT id FROM scope_archives ORDER BY id').all()
       .map(row => this.archive(z.object({ id: z.string() }).parse(row).id)!);
   }
-  trackArchiveFile(generation: string, scope: string) {
+  async trackArchiveFile(generation: string, scope: string) {
+    await this.advanceManifest(10);
     this.db().prepare('INSERT INTO archive_files VALUES (?,?)').run(z.string().uuid().parse(generation), scope);
   }
-  archiveFiles(): string[] {
-    return this.db().prepare('SELECT generation FROM archive_files WHERE scope NOT IN (SELECT id FROM storage_helpers)').all()
+  archiveFiles(id?: string): string[] {
+    return this.db().prepare(`SELECT generation FROM archive_files WHERE scope NOT IN (SELECT id FROM storage_helpers)
+      AND (? IS NULL OR scope=?)`).all(id ?? null, id ?? null)
       .map(row => z.object({ generation: z.string().uuid() }).parse(row).generation);
   }
   forgetArchiveFile(generation: string) {
@@ -423,6 +425,18 @@ export class CallerRuntimeStore {
   }
   discardArchive(id: string) {
     this.db().prepare('DELETE FROM scope_archives WHERE id=?').run(id);
+  }
+  hasArchiveData(id: string) { return !!this.archive(id) || this.archiveFiles(id).length > 0; }
+  retireDormantArchive(id: string) {
+    const db = this.db();
+    if (db.prepare('SELECT id FROM scopes WHERE id=?').get(id) || !this.hasArchiveData(id))
+      throw new Error('no dormant archive to remove');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      this.discardArchive(id);
+      db.prepare('DELETE FROM preparations WHERE id=?').run(id);
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
   expireArchive(id: string, now: number) {
     const a = this.archive(id);

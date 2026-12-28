@@ -46,6 +46,11 @@ export class CallerArchives {
     await this.syncDirectory(this.directory);
     this.store.forgetArchiveFile(generation);
   }
+  async purgeFiles(id: string) {
+    // Retired and partially staged generations still belong to this caller.
+    // A crash after completeRestore can leave them until the next collection.
+    for (const generation of this.store.archiveFiles(id)) await this.unlink(generation);
+  }
   async verify(a: CallerArchive, signal?: AbortSignal) {
     const fd = await open(this.file(a.generation), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
@@ -79,7 +84,7 @@ export class CallerArchives {
     await (await open(path, 'wx', 0o600)).close();
     // An interruption here can leave an empty unknown file, never someone
     // else's file recorded as ours after an exclusive-create collision.
-    this.store.trackArchiveFile(generation, id);
+    await this.store.trackArchiveFile(generation, id);
     const digest = await this.storage.manage('backup', id, signal, { path });
     if (!digest) throw new Error('storage helper did not verify archive');
     const archive = { id, kind: scope.kind, principalId: scope.principalId, namespace: scope.namespace,

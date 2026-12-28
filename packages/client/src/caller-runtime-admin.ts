@@ -122,7 +122,7 @@ export async function runCallerState(args: {
     if (args.inspectPrincipal !== undefined && !selected && !selectedPreparation && !pool.store.archive(scopeDigest(config.agent_id, args.inspectPrincipal))) throw new Error('unknown principal; legacy scopes without an observed identity cannot be looked up by principal');
     const target = args.deleteScope ?? args.recreateScope;
     if (target !== undefined) {
-      if (!ids.includes(target) && args.deleteScope !== undefined && pool.store.archive(target)) await pool.purgeDormantArchive(target);
+      if (!ids.includes(target) && args.deleteScope !== undefined && pool.store.hasArchiveData(target)) await pool.purgeDormantArchive(target);
       else if (!ids.includes(target) && args.deleteScope !== undefined) await pool.store.cancelUnallocatedPreparation(target);
       else {
         if (!ids.includes(target)) throw new Error('unknown caller scope');

@@ -2,7 +2,7 @@ import { formatFederatedPrincipal, type UpFrame } from '@vicoop-bridge/protocol'
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, writeFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runCallerContainerInit } from './caller-container-init.js';
@@ -184,7 +184,7 @@ USER node
 // storage and a fixture worker that reads/writes as the unprivileged caller.
 async function exerciseArchive(runtime: CallerRuntimeOptions, stateDirectory: string,
   command: (args: string[]) => Promise<string>) {
-  const options = CallerRuntimeConfig.parse({ ...runtime, stateDirectory, maxScopes: 1, concurrency: { perCaller: 2 },
+  const options = CallerRuntimeConfig.parse({ ...runtime, stateDirectory, maxScopes: 1, maxContexts: 2, concurrency: { perCaller: 2 },
     retention: { evictWhenFull: true, minIdleMs: 0, archive: { enabled: true, maxStorageMiB: 128 } } });
   const agent = 'archive-integration';
   let pool = new DockerCallerRuntimePool('claude', options, agent);
@@ -244,6 +244,9 @@ async function exerciseArchive(runtime: CallerRuntimeOptions, stateDirectory: st
     });
     backend = makeBackend();
     await backend.initialize();
+    const excess = await request('alice', 'three', 'write');
+    assert.match(JSON.stringify(excess.at(-1)), /runtime_capacity/);
+    assert.deepEqual(await pool.store.scopes(), [bob]);
     // A zero-length substitution must fail before evicting the healthy B.
     const path = join(stateDirectory, 'archives', saved.generation + '.img');
     const bytes = await readFile(path);
@@ -262,6 +265,13 @@ async function exerciseArchive(runtime: CallerRuntimeOptions, stateDirectory: st
     for (const frames of returns) assert.equal(frames.at(-1)?.type, 'task.complete', JSON.stringify(frames));
     assert.match(JSON.stringify(returns), /"archiveRestored":true,"workspaceRestored":true,"conversationReset":true/);
     assert.equal(pool.store.archive(alice), undefined);
+    await assert.rejects(stat(path), { code: 'ENOENT' });
+    // Model an interrupted backup that left a tracked staging generation.
+    const staged = randomUUID(), partial = join(stateDirectory, 'archives', staged + '.img');
+    await writeFile(partial, 'previous caller data', { mode: 0o600 });
+    await pool.store.trackArchiveFile(staged, alice);
+    await backend.removeIdle(alice);
+    await assert.rejects(stat(partial), { code: 'ENOENT' });
     await backend.removeIdle(bob);
     assert.equal(pool.store.archive(bob), undefined);
   } finally {

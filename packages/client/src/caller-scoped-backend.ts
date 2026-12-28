@@ -125,7 +125,7 @@ export class CallerScopedBackend implements Backend {
   }
   async removeIdle(id: string): Promise<void> {
     return this.serialize(async () => {
-      if (!this.entries.has(id) && this.pool.store.archive(id)) {
+      if (!this.entries.has(id) && this.pool.store.hasArchiveData(id)) {
         this.removing.add(id);
         try { await this.pool.purgeDormantArchive(id); } finally { this.removing.delete(id); }
       } else await this.removeEligible(id, 'operator');
@@ -433,10 +433,13 @@ export class CallerScopedBackend implements Backend {
           if (!resolved) return;
           task = resolved;
           if (opts.retention.archive?.enabled) {
-            try { await this.pool.preflightArchive(id, task.executionScope!.principalId, waiting); }
-            catch {
+            try {
+              await this.pool.preflightArchive(id, task.executionScope!.principalId, waiting,
+                this.scheduler ? this.contextKey(id, task.contextId) : undefined);
+            } catch (error) {
               waiting.throwIfAborted();
-              this.fail(task, emit, 'runtime_archive_unavailable', new CallerArchiveUnavailableError().message);
+              if (error instanceof CallerContextCapacityError) this.fail(task, emit, 'runtime_capacity', error.message);
+              else this.fail(task, emit, 'runtime_archive_unavailable', new CallerArchiveUnavailableError().message);
               return;
             }
           }
