@@ -891,6 +891,12 @@ export class DockerCallerRuntimePool {
     try { await this.stopContainer(id); }
     finally { if (helperFailure) throw helperFailure; }
   }
+  async stopForBackup(id: string) {
+    await this.stop(id);
+    // The backup helper detaches this loop even if its subsequent copy or
+    // commit fails. The next context needs ordinary scope attachment again.
+    this.preparedScopes.delete(id);
+  }
   private async stopContainer(id: string): Promise<void> {
     // Unconfirmed reservations may refer to orphan resources; normal cleanup
     // must not touch them. Explicit offline removal still validates ownership.

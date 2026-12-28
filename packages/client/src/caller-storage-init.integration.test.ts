@@ -188,6 +188,11 @@ async function exerciseArchive(runtime: CallerRuntimeOptions, stateDirectory: st
     retention: { evictWhenFull: true, minIdleMs: 0, archive: { enabled: true, maxStorageMiB: 128 } } });
   const agent = 'archive-integration';
   let pool = new DockerCallerRuntimePool('claude', options, agent);
+  await pool.initialize(false, true);
+  const prepared = await pool.prepare('alice');
+  await command(['exec', prepared.name, 'node', '-e', "require('fs').writeFileSync('/workspace/legacy','original')"]);
+  await pool.close();
+  pool = new DockerCallerRuntimePool('claude', options, agent);
   const makeBackend = () => new CallerScopedBackend(agent, pool, async initial => {
     let container = initial;
     return { healthy: () => true, settle: async () => {}, close() {}, bindContainer(c) { container = c; },
@@ -195,6 +200,8 @@ async function exerciseArchive(runtime: CallerRuntimeOptions, stateDirectory: st
         const expected = task.executionScope!.principalId + '/' + task.contextId;
         const result = await command(['exec', '--user', '1000:1000', container.name, 'node', '-e',
           `const fs=require('fs'), assert=require('assert/strict');
+           if (process.argv[2].startsWith('alice/')) assert.equal(fs.readFileSync('/caller-workspace/legacy','utf8'),'original');
+           else assert.equal(fs.existsSync('/caller-workspace/legacy'),false);
            for (const path of ['/workspace/marker', '/data/sessions/claude/config/marker']) {
              if (process.argv[1] === 'write') fs.writeFileSync(path, process.argv[2], {flag:'wx'});
              assert.equal(fs.readFileSync(path,'utf8'),process.argv[2]);
@@ -218,6 +225,13 @@ async function exerciseArchive(runtime: CallerRuntimeOptions, stateDirectory: st
   const alice = scopeDigest(agent, 'alice'), bob = scopeDigest(agent, 'bob');
   try {
     for (const context of ['one', 'two']) assert.equal((await request('alice', context, 'write')).at(-1)?.type, 'task.complete');
+    const commit = pool.store.commitArchive.bind(pool.store);
+    pool.store.commitArchive = async () => { throw new Error('injected catalog disk full after snapshot'); };
+    assert.equal((await request('bob', 'one', 'write')).at(-1)?.type, 'task.fail');
+    assert.deepEqual(await pool.store.scopes(), [alice]);
+    assert.equal(pool.store.archive(alice), undefined);
+    assert.equal((await request('alice', 'two', 'read')).at(-1)?.type, 'task.complete');
+    pool.store.commitArchive = commit;
     assert.equal((await request('bob', 'one', 'write')).at(-1)?.type, 'task.complete');
     const saved = pool.store.archive(alice)!;
     assert.deepEqual(await pool.store.scopes(), [bob]);

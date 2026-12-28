@@ -152,7 +152,7 @@ export class CallerScopedBackend implements Backend {
         await within(worker.settle(), 15000);
       }
       if (reason !== 'operator' && this.pool.options.retention?.archive?.enabled) {
-        await this.pool.stop(id);
+        await this.pool.stopForBackup(id);
         entry.contextWorkers.clear();
         entry.worker = undefined;
         entry.dockerId = undefined;

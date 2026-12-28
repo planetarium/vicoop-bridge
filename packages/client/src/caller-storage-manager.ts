@@ -170,6 +170,12 @@ export async function runStorageManager(request: StorageRequest, options: {
         digest(archive) === request.digest, 'archive verification failed');
       if (row.state === 'restoring') {
         requireState(!existsSync(image) || !run('losetup', '-j', image), 'partial restore is attached');
+        // An interrupted attempt may have charged the catalog without
+        // allocating any blocks. Recheck physical reserve on every retry.
+        const allocated = existsSync(image) ? statSync(image).blocks * 512 : 0;
+        const space = statfsSync(root);
+        requireState(space.bavail * space.bsize >= Math.max(0, size - allocated) + reserve,
+          'pool free-space reserve would be exhausted');
         const fd = openSync(image, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
         try {
           run('fallocate', '--length', String(size), image);
