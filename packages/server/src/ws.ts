@@ -584,7 +584,7 @@ function handleConnection(ws: WebSocket, req: IncomingMessage, opts: ServerWsOpt
           // heartbeat marker off `event.metadata[<URI>].heartbeat` here
           // (planetarium/a2x-internal-router#95).
           ...(frame.metadata !== undefined ? { metadata: frame.metadata } : {}),
-        });
+        }, waiting ? undefined : outputReceipt(frame));
         acknowledge(b);
         break;
       }
@@ -620,7 +620,7 @@ function handleConnection(ws: WebSocket, req: IncomingMessage, opts: ServerWsOpt
           },
           append: frame.append,
           lastChunk: frame.lastChunk,
-        });
+        }, outputReceipt(frame));
         acknowledge(b);
         break;
       }
@@ -645,14 +645,13 @@ function handleConnection(ws: WebSocket, req: IncomingMessage, opts: ServerWsOpt
         // the sink: the executor prices the task off the binding when it
         // consumes that event, and pushStatus only enqueues, so setting it
         // first makes the ordering unconditional.
-        if (frame.requestOutputReceipt) b.requestOutputReceipt = true;
         if (frame.usage !== undefined) b.usage = frame.usage;
         b.sink.pushStatus({
           taskId: frame.taskId,
           contextId: b.contextId,
           final: true,
           status: wireStatusToA2X(frame.status, frame.taskId, b.contextId),
-        });
+        }, outputReceipt(frame));
         b.sink.finish();
         if (b.executionId !== undefined && b.nextClientSeq !== undefined) {
           opts.registry.rememberTerminalReceipt(b, b.nextClientSeq - 1);
@@ -729,6 +728,10 @@ function handleConnection(ws: WebSocket, req: IncomingMessage, opts: ServerWsOpt
         ws.close(4007, 'duplicate hello');
         break;
     }
+  }
+
+  function outputReceipt(frame: { callerOutputId?: string; seq?: number }) {
+    return frame.callerOutputId && frame.seq !== undefined ? { id: frame.callerOutputId, seq: frame.seq } : undefined;
   }
 
   function acknowledge(binding: TaskBinding): void {

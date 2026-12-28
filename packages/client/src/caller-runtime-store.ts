@@ -335,8 +335,8 @@ export class CallerRuntimeStore {
     db.exec(`
       CREATE TABLE IF NOT EXISTS scope_activity (id TEXT PRIMARY KEY, used INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS scope_removals (id TEXT PRIMARY KEY, reason TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS workspace_resets (id TEXT PRIMARY KEY, noticeExecution TEXT);
-      CREATE TABLE IF NOT EXISTS file_deliveries (id TEXT NOT NULL, execution TEXT NOT NULL, PRIMARY KEY(id, execution));
+      CREATE TABLE IF NOT EXISTS workspace_resets (id TEXT PRIMARY KEY, receipt TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS file_deliveries (id TEXT NOT NULL, execution TEXT NOT NULL, receipt TEXT PRIMARY KEY);
     `);
     for (const row of db.prepare('SELECT scope, context FROM caller_contexts').all()) {
       const value = z.object({ scope: z.string().regex(/^[a-f0-9]{64}$/), context: z.string().regex(/^[a-f0-9]{64}$/) }).parse(row);
@@ -373,12 +373,14 @@ export class CallerRuntimeStore {
   hasUndeliveredFiles(id: string): boolean {
     return !!this.db().prepare('SELECT id FROM file_deliveries WHERE id = ? LIMIT 1').get(id);
   }
-  holdFileDelivery(id: string, execution: string): void {
-    this.db().prepare('INSERT OR IGNORE INTO file_deliveries VALUES (?, ?)').run(id, execution);
+  holdFileDelivery(id: string, execution: string): string {
+    const receipt = randomUUID();
+    this.db().prepare('INSERT INTO file_deliveries VALUES (?, ?, ?)').run(id, execution, receipt);
+    return receipt;
   }
-  confirmStoredOutput(id: string, execution: string): void {
-    this.db().prepare('DELETE FROM file_deliveries WHERE id = ? AND execution = ?').run(id, execution);
-    this.db().prepare('DELETE FROM workspace_resets WHERE id = ? AND noticeExecution = ?').run(id, execution);
+  confirmStoredOutput(id: string, execution: string, receipt: string): void {
+    this.db().prepare('DELETE FROM file_deliveries WHERE id = ? AND execution = ? AND receipt = ?').run(id, execution, receipt);
+    this.db().prepare('DELETE FROM workspace_resets WHERE id = ? AND receipt = ?').run(id, receipt);
   }
   removal(id: string): RemovalReason | undefined {
     const row = this.db().prepare('SELECT reason FROM scope_removals WHERE id = ?').get(id);
@@ -392,8 +394,9 @@ export class CallerRuntimeStore {
   workspaceReset(id: string): boolean {
     return !!this.db().prepare('SELECT id FROM workspace_resets WHERE id = ?').get(id);
   }
-  noteReset(id: string, execution: string): void {
-    this.db().prepare('UPDATE workspace_resets SET noticeExecution = ? WHERE id = ?').run(execution, id);
+  resetReceipt(id: string): string {
+    return z.object({ receipt: z.string().uuid() }).parse(
+      this.db().prepare('SELECT receipt FROM workspace_resets WHERE id = ?').get(id)).receipt;
   }
   private async atomicWrite(path: string, value: unknown): Promise<void> {
     const next = join(this.directory, `.record-${randomUUID()}`);
@@ -585,7 +588,7 @@ export class CallerRuntimeStore {
     const db = this.db();
     db.exec('BEGIN IMMEDIATE');
     try {
-      db.prepare('INSERT OR REPLACE INTO workspace_resets SELECT id, NULL FROM scope_removals WHERE id = ?').run(id);
+      db.prepare('INSERT OR REPLACE INTO workspace_resets SELECT id, ? FROM scope_removals WHERE id = ?').run(randomUUID(), id);
       db.prepare('DELETE FROM scope_removals WHERE id = ?').run(id);
       db.prepare('DELETE FROM scope_activity WHERE id = ?').run(id);
       db.prepare('DELETE FROM file_deliveries WHERE id = ?').run(id);

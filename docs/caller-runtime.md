@@ -410,8 +410,7 @@ caller at capacity to evict a caller last used at least three days ago.
 - Online operator removal bypasses the age threshold. Running and queued
   requests, native approval waits, unacknowledged file delivery, incomplete
   setup/allocation/context initialization and uncertain cleanup protect a scope.
-  File delivery is held from frame emission until the bridge confirms that the successful
-  task output was stored, including managed uploads and reconnect replay.
+  File delivery is held from frame emission until the bridge confirms that each file was stored, including managed uploads and reconnect replay.
   A transport ACK alone does not release this hold. Older servers cannot
   issue storage receipts. Upgrade the server before using file delivery with
   retention. An unconfirmed delivery
@@ -430,7 +429,7 @@ caller at capacity to evict a caller last used at least three days ago.
   or `capacity`). An opaque reset marker survives deletion. The caller's next
   successful workspace acquisition reports `workspaceReset: true`,
   `workspaceRestored: false` and `conversationReset: true` in `vicoop.runtime`.
-  The notice stays pending until the bridge confirms storage of the response.
+  The notice stays pending until the bridge confirms storage of that notice.
 - Starting this daemon upgrades the state manifest to version 9 so older
   binaries cannot ignore activity, delivery holds or unfinished removals.
   Preserve an offline backup before upgrading if a binary rollback is needed.

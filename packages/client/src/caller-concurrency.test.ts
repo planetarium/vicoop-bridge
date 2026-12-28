@@ -198,7 +198,7 @@ test('a saturated execution scheduler cannot evict an idle workspace for a rejec
   const f = fixture('codex', { maxScopes: 2, queueLimit: 0, concurrency: { global: 1 },
     retention: { evictWhenFull: true, minIdleMs: 0 } });
   Object.assign(f.pool.store, { preparation: async () => undefined,
-    removable() { assert.fail('should reject at the scheduler before considering eviction'); } });
+    removable: () => true, lastUsed: () => 0 });
   await f.run(task('one')).done;
   const hold = f.hold('two');
   const running = f.run(task('two', 'ctx', 'bob'));
@@ -208,5 +208,59 @@ test('a saturated execution scheduler cannot evict an idle workspace for a rejec
   assert.match(JSON.stringify(rejected.frames), /runtime_capacity/);
   hold.resolve();
   await running.done;
+  await f.backend.close();
+});
+
+test('full with no eligible scope returns retained capacity immediately even with a busy scheduler', async () => {
+  const f = fixture('codex', { maxScopes: 1, concurrency: { global: 1, queueTimeoutMs: 1000 },
+    retention: { evictWhenFull: true, minIdleMs: 0 } });
+  Object.assign(f.pool.store, { preparation: async () => undefined });
+  const hold = f.hold('active');
+  const running = f.run(task('active'));
+  await tick();
+  const denied = f.run(task('new', 'other', 'bob'));
+  await denied.done;
+  assert.match(JSON.stringify(denied.frames), /runtime_capacity/);
+  hold.resolve();
+  await running.done;
+  await f.backend.close();
+});
+
+test('cached context workers repeat a reset until a stored-output receipt clears it', async () => {
+  const f = fixture('codex');
+  let reset = true;
+  Object.assign(f.pool.store, { workspaceReset: () => reset, resetReceipt: () => 'cbd7d219-bf92-432d-83db-559630fd4872' });
+  for (const key of ['first', 'again', 'confirmed']) {
+    if (key === 'confirmed') reset = false;
+    const turn = f.run(task(key, 'context'));
+    await turn.done;
+    assert.equal(turn.frames.some(frame => frame.type === 'task.status' && frame.callerOutputId), reset);
+  }
+  await f.backend.close();
+});
+
+test('a returning caller spends one queue deadline across removal and scheduler waits', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10_000 });
+  const f = fixture('codex', { maxScopes: 2, concurrency: { global: 1, queueTimeoutMs: 1000 } });
+  Object.assign(f.pool.store, { removable: () => true, beginRemoval: async () => {} });
+  const deleting = gate(), releaseDeletion = gate();
+  Object.assign(f.pool, { validateRetainedStorage: async () => {},
+    remove: async () => { deleting.resolve(); await releaseDeletion.promise; } });
+  await f.run(task('original')).done;
+  const removal = f.backend.removeIdle(scopeDigest('agent', 'alice'));
+  await deleting.promise;
+  const hold = f.hold('occupy');
+  const occupying = f.run(task('occupy', 'other', 'bob'));
+  await tick();
+  const returning = f.run(task('return'));
+  t.mock.timers.tick(650);
+  releaseDeletion.resolve();
+  await removal;
+  await tick();
+  t.mock.timers.tick(351);
+  await returning.done;
+  assert.match(JSON.stringify(returning.frames), /runtime_queue_timeout/);
+  hold.resolve();
+  await occupying.done;
   await f.backend.close();
 });

@@ -1167,9 +1167,9 @@ test('online removal rejects busy, queued and undelivered scopes; acquire racing
   assert.ok(Date.parse(list.scopes[0].lastUsedAt));
   resume();
   await Promise.all([active, queued]);
-  f.store.holdFileDelivery(id, 'pending');
+  const receipt = f.store.holdFileDelivery(id, 'pending');
   await assert.rejects(admin(id), /refused/);
-  f.store.confirmStoredOutput(id, 'pending');
+  f.store.confirmStoredOutput(id, 'pending', receipt);
   let removed!: () => void, wait!: () => void;
   const removing = new Promise<void>(resolve => { removed = resolve; });
   const gate = new Promise<void>(resolve => { wait = resolve; });
@@ -1186,7 +1186,7 @@ test('online removal rejects busy, queued and undelivered scopes; acquire racing
   assert.match(JSON.stringify(frames), /"workspaceReset":true,"workspaceRestored":false/);
   assert.equal(frames.at(-1)?.type, 'task.complete');
   assert.equal(f.workers.length, 2);
-  f.store.confirmStoredOutput(id, task('alice').executionId!);
+  f.store.confirmStoredOutput(id, task('alice').executionId!, f.store.resetReceipt(id));
   assert.doesNotMatch(JSON.stringify(await f.run()), /workspaceReset/);
 });
 
@@ -1237,6 +1237,19 @@ test('cancellation during removal preflight releases the waiter and preserves th
   assert.match(JSON.stringify(await waiter), /runtime_canceled/);
   release();
   await flush();
+  assert.deepEqual(f.stops, []);
+  assert.ok(await f.store.findPrincipal('alice'));
+});
+
+test('unreadable managed input leaves the LRU workspace intact', async t => {
+  const f = await retentionFixture(t, { maxScopes: 1, retention: { evictWhenFull: true, minIdleMs: 0 } });
+  await f.run();
+  const bob = task('bob');
+  const frames = await managedDelivery.run({ readInput: async () => { throw new Error('gone'); } }, () => f.run({
+    ...bob, managedInputIndices: [0], message: { ...bob.message,
+      parts: [{ kind: 'file', file: { name: 'request.png', mimeType: 'image/png', uri: 'https://fixture.invalid/input' } }] },
+  }));
+  assert.match(JSON.stringify(frames), /invalid_attachment/);
   assert.deepEqual(f.stops, []);
   assert.ok(await f.store.findPrincipal('alice'));
 });

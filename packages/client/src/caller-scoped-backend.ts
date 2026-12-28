@@ -393,6 +393,10 @@ export class CallerScopedBackend implements Backend {
             this.fail(task, emit, 'runtime_setup_pending', 'Your environment is awaiting setup');
             return;
           }
+          if (!this.candidates(opts.retention.minIdleMs).length) {
+            this.fail(task, emit, 'runtime_capacity', 'Retained caller capacity reached');
+            return;
+          }
           if (this.scheduler) {
             // Obtain actual scheduler capacity before committing to data deletion.
             release = await this.scheduler.acquire(id, this.contextKey(id, task.contextId), waiting);
@@ -402,6 +406,9 @@ export class CallerScopedBackend implements Backend {
             this.pending++;
             legacySlot = true;
           }
+          const resolved = await this.resolveInputs(task, emit, waiting);
+          if (!resolved) return;
+          task = resolved;
           for (const candidate of this.candidates(opts.retention.minIdleMs)) {
             waiting.throwIfAborted();
             if (this.entries.has(id) || this.entries.size < opts.maxScopes) break;
@@ -449,7 +456,7 @@ export class CallerScopedBackend implements Backend {
       return;
     }
     this.pool.store.touch(id);
-    if (this.scheduler) return this.executeConcurrent(id, task, emit, signal, schedulerLease);
+    if (this.scheduler) return this.executeConcurrent(id, task, emit, signal, schedulerLease, deadline);
     const opts = this.pool.options;
     if (this.pending >= opts.maxScopes + opts.queueLimit) {
       this.fail(task, emit, 'runtime_capacity', 'Caller queue full');
@@ -735,7 +742,7 @@ export class CallerScopedBackend implements Backend {
       this.controllers.delete(controller);
     }
   }
-  private async executeConcurrent(id: string, task: TaskAssignFrame, emit: Emit, signal: AbortSignal, lease?: () => void): Promise<void> {
+  private async executeConcurrent(id: string, task: TaskAssignFrame, emit: Emit, signal: AbortSignal, lease?: () => void, deadline?: number): Promise<void> {
     const opts = this.pool.options;
     let entry = this.entries.get(id);
     if (!entry) {
@@ -757,7 +764,7 @@ export class CallerScopedBackend implements Backend {
     const controller = new AbortController();
     this.controllers.add(controller);
     let phase = 'queue';
-    let deadlineMs = opts.concurrency!.queueTimeoutMs;
+    let deadlineMs = deadline === undefined ? opts.concurrency!.queueTimeoutMs : Math.max(1, deadline - Date.now());
     const abort = () => cancelRuntime(controller, cancellationSource(signal));
     const stopObserving = observeCancellation(controller.signal, task.taskId, () => ({ phase, deadlineMs }));
     signal.addEventListener('abort', abort, { once: true });
@@ -796,15 +803,16 @@ export class CallerScopedBackend implements Backend {
       controller.signal.throwIfAborted();
       phase = 'backend-initialization';
       worker = entry.contextWorkers.get(context);
+      const reset = this.pool.store.workspaceReset(id);
       if (!worker) {
         worker = await this.factory(container, controller.signal);
         entry.contextWorkers.set(context, worker);
-        if (this.pool.store.workspaceReset(id)) this.notifyReset(id, task, emit);
-        else emit({ type: 'task.status', taskId: task.taskId,
+        if (!reset) emit({ type: 'task.status', taskId: task.taskId,
           status: { state: 'working', timestamp: new Date().toISOString() },
           metadata: { 'vicoop.runtime': { workspaceMode: 'context', workspaceRestored: container.recovered,
             conversationReset: entry.recovered || entry.contexts.has(context), legacyWorkspace: '/caller-workspace' } } });
       }
+      if (reset) this.notifyReset(id, task, emit);
       worker.bindContainer?.(container);
       entry.contexts.add(context);
       phase = 'execution';
@@ -875,16 +883,15 @@ export class CallerScopedBackend implements Backend {
       if (!entry.failedContexts.has(context)) release?.();
     }
   }
-  holdFileDelivery(id: string, execution: string) { this.pool.store.holdFileDelivery(id, execution); }
-  confirmStoredOutput(id: string, execution: string) { this.pool.store.confirmStoredOutput(id, execution); }
+  holdFileDelivery(id: string, execution: string) { return this.pool.store.holdFileDelivery(id, execution); }
+  confirmStoredOutput(id: string, execution: string, receipt: string) { this.pool.store.confirmStoredOutput(id, execution, receipt); }
   private notifyReset(id: string, task: TaskAssignFrame, emit: Emit) {
-    emit({ type: 'task.status', taskId: task.taskId,
+    emit({ type: 'task.status', taskId: task.taskId, callerOutputId: this.pool.store.resetReceipt(id),
       status: { state: 'working', timestamp: new Date().toISOString(), message: {
         role: 'agent', messageId: `${task.executionId}-workspace-reset`,
         parts: [{ kind: 'text', text: 'Your previous workspace was removed. This request starts with a new workspace.' }],
       } },
       metadata: { 'vicoop.runtime': { workspaceReset: true, workspaceRestored: false, conversationReset: true } } });
-    this.pool.store.noteReset(id, task.executionId!);
   }
   stop() {
     this.stopped = true;

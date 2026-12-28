@@ -401,6 +401,7 @@ export const HelloFrame = z.object({
 });
 
 export const TaskStatusFrame = z.object({
+  callerOutputId: z.string().uuid().optional(),
   type: z.literal('task.status'),
   taskId: z.string(),
   executionId: z.string().min(1).max(128).optional(),
@@ -430,6 +431,7 @@ export const TaskStatusFrame = z.object({
 });
 
 export const TaskArtifactFrame = z.object({
+  callerOutputId: z.string().uuid().optional(),
   type: z.literal('task.artifact'),
   taskId: z.string(),
   executionId: z.string().min(1).max(128).optional(),
@@ -470,13 +472,13 @@ export const TaskUsage = z.object({
 export type TaskUsage = z.infer<typeof TaskUsage>;
 
 export const TaskCompleteFrame = z.object({
+  callerOutputId: z.string().uuid().optional(),
   type: z.literal('task.complete'),
   taskId: z.string(),
   executionId: z.string().min(1).max(128).optional(),
   seq: z.number().int().nonnegative().optional(),
   status: TaskStatus,
   usage: TaskUsage.optional(),
-  requestOutputReceipt: z.literal(true).optional(),
 });
 
 export const TaskFailFrame = z.object({
@@ -680,7 +682,7 @@ export const TaskAckFrame = z.object({
   executionId: z.string().min(1).max(128),
   acceptedSeq: z.number().int().nonnegative(),
   // Optional second receipt issued only after the successful output is persisted.
-  storedCallerScope: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  storedOutput: z.object({ scope: z.string().regex(/^[a-f0-9]{64}$/), id: z.string().uuid() }).optional(),
 });
 
 export const PingFrame = z.object({ type: z.literal('ping') });

@@ -145,7 +145,6 @@ function carriesFile(frame: UpFrame): boolean {
   return parts?.some(part => part.kind === 'file') ?? false;
 }
 interface ClientRun {
-  requestOutputReceipt?: boolean;
   uploadHeartbeat?: () => void;
   controller: AbortController;
   suppressed: boolean;
@@ -496,7 +495,8 @@ export class Client {
           break;
         case 'task.ack':
           this.acknowledgeFrames(frame.executionId, frame.acceptedSeq);
-          if (frame.storedCallerScope) this.opts.backend.confirmStoredOutput?.(frame.storedCallerScope, frame.executionId);
+          if (frame.storedOutput)
+            this.opts.backend.confirmStoredOutput?.(frame.storedOutput.scope, frame.executionId, frame.storedOutput.id);
           break;
         case 'task.assign':
           if (this.opts.backend.requiresCallerScope && (!this.callerScopeReady ||
@@ -770,12 +770,7 @@ export class Client {
     }
 
     const seq = run.nextSeq++;
-    if (this.opts.backend.confirmStoredOutput && (carriesFile(frame) ||
-        (frame.type === 'task.status' && (frame.metadata?.['vicoop.runtime'] as { workspaceReset?: boolean })?.workspaceReset === true)))
-      run.requestOutputReceipt = true;
-    const reliableFrame = { ...frame,
-      ...(run.requestOutputReceipt && frame.type === 'task.complete' ? { requestOutputReceipt: true } : {}),
-      executionId: run.executionId, seq } as TaskUpFrame;
+    const reliableFrame = { ...frame, executionId: run.executionId, seq } as TaskUpFrame;
     const encoded = encodeFrame(reliableFrame);
     const bytes = Buffer.byteLength(encoded, 'utf8');
     const frameLimit = this.pendingFrameLimit();
@@ -1202,8 +1197,9 @@ export async function processTask(
   deps.logger.info(`backend.start taskId=${taskTok} backend=${backendTok}`);
   try {
     const trackFiles = (forward: Emit): Emit => output => {
-      if (frame.executionScope && frame.executionId && carriesFile(output))
-        deps.backend.holdFileDelivery?.(frame.executionScope.id, frame.executionId);
+      if (frame.executionScope && frame.executionId && deps.backend.holdFileDelivery &&
+          (output.type === 'task.status' || output.type === 'task.complete' || output.type === 'task.artifact') && carriesFile(output))
+        output = { ...output, callerOutputId: deps.backend.holdFileDelivery(frame.executionScope.id, frame.executionId) };
       forward(output);
     };
     if (deps.upload) {

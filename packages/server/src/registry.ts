@@ -46,14 +46,14 @@ export interface ClientConnection {
  * client are translated into `TaskArtifactUpdateEvent`/`TaskStatusUpdateEvent`
  * and pushed here; the executor's `executeStream()` yields from it.
  */
+export interface OutputReceipt { id: string; seq: number }
 export interface TaskSink {
-  pushStatus(event: TaskStatusUpdateEvent): void;
-  pushArtifact(event: TaskArtifactUpdateEvent): void;
+  pushStatus(event: TaskStatusUpdateEvent, receipt?: OutputReceipt): void;
+  pushArtifact(event: TaskArtifactUpdateEvent, receipt?: OutputReceipt): void;
   finish(): void;
 }
 
 export interface TaskBinding {
-  requestOutputReceipt?: boolean;
   attachmentRegistration?: string;
   managedInputs?: Map<number, string>;
   confirmedAttachments?: Set<string>;

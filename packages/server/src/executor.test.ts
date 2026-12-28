@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createDb } from './db.js';
 import { PostgresTaskStore } from './postgres-task-store.js';
@@ -1941,7 +1941,7 @@ test('Orca Bot assignments attest only a sole matching direct grant', async () =
   }
 });
 
-test('blocking send retains the workspace reset and confirms output only after a successful final write', async () => {
+test('blocking send retains the workspace reset and confirms output only after a successful store write', async () => {
   for (const fails of [false, true]) {
     const { ws, sent } = makeWsCapture();
     const registry = new Registry();
@@ -1962,17 +1962,45 @@ test('blocking send retains the workspace reset and confirms output only after a
     const result = executor.execute(task, { role: 'user', messageId: 'm', parts: [{ text: 'hello' }],
       metadata: { _principalId: 'apikey:alice' } });
     const binding = registry.getBinding(task.id)!;
-    binding.requestOutputReceipt = true;
+    const id = randomUUID();
     binding.nextClientSeq = 3;
     const runtime = { workspaceReset: true, workspaceRestored: false, conversationReset: true };
     binding.sink.pushStatus({ taskId: task.id, contextId: 'context', status: { state: TaskState.WORKING },
-      final: false, metadata: { 'vicoop.runtime': runtime } });
+      final: false, metadata: { 'vicoop.runtime': runtime } }, { id, seq: 0 });
     binding.sink.pushStatus({ taskId: task.id, contextId: 'context', status: { state: TaskState.COMPLETED }, final: true });
     binding.sink.finish();
     assert.deepEqual((await result).metadata?.['vicoop.runtime'], runtime);
     const receipt = sent.map(frame => parseDownFrame(frame)).find(frame => frame.type === 'task.ack');
     assert.equal(!!receipt, committed);
     assert.equal(committed, !fails);
-    if (receipt) assert.match(receipt.storedCallerScope!, /^[a-f0-9]{64}$/);
+    if (receipt) {
+      assert.match(receipt.storedOutput!.scope, /^[a-f0-9]{64}$/);
+      assert.equal(receipt.storedOutput!.id, id);
+    }
   }
+});
+
+test('stored file receipts survive later task failure; a continued task clears a previous workspace reset', async () => {
+  const { ws, sent } = makeWsCapture();
+  const registry = new Registry();
+  registry.registerAgent({ agentId: 'agent', clientId: 'client', ownerPrincipal: 'owner',
+    protocolCapabilities: ['caller-runtime-v1', EXECUTION_SCOPE_V1_CAPABILITY, CALLER_CONTEXT_V2_CAPABILITY, TASK_REPLAY_CAPABILITY],
+    agentCard: makeAgentCard(), allowedCallers: [], ws, connectedAt: 0 });
+  const store = captureTaskStore();
+  const executor = new WSForwardingExecutor('agent', registry, store);
+  const task = { id: 'continued', contextId: 'ctx', status: { state: TaskState.INPUT_REQUIRED },
+    metadata: { 'vicoop.runtime': { workspaceReset: true } } } as Task;
+  const run = executor.execute(task, { messageId: 'next', role: 'user', parts: [{ text: 'continue' }],
+    metadata: { _principalId: 'apikey:alice' } });
+  const binding = registry.getBinding(task.id)!;
+  const id = randomUUID();
+  binding.sink.pushArtifact({ taskId: task.id, contextId: 'ctx', lastChunk: true,
+    artifact: { artifactId: 'file', parts: [{ raw: 'YQ==', mediaType: 'text/plain' }] } }, { id, seq: 0 });
+  binding.sink.pushStatus({ taskId: task.id, contextId: 'ctx', final: true, status: { state: TaskState.FAILED } });
+  binding.sink.finish();
+  const result = await run;
+  assert.equal(result.status.state, TaskState.FAILED);
+  assert.equal(result.metadata?.['vicoop.runtime'], undefined);
+  assert.equal(result.artifacts?.[0].artifactId, 'file');
+  assert.ok(sent.map(frame => parseDownFrame(frame)).some(frame => frame.type === 'task.ack' && frame.storedOutput?.id === id));
 });
