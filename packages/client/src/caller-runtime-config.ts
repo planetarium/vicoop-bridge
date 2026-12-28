@@ -95,6 +95,11 @@ export const CallerRuntimeConfig = z
     maxScopes: z.number().int().min(1).max(32).default(8),
     retention: z.object({
       expireAfterMs: z.number().int().positive().safe().optional(),
+      archive: z.object({
+        enabled: z.boolean().default(false),
+        expireAfterMs: z.number().int().min(1).max(3650 * 86_400_000).default(30 * 86_400_000),
+        maxStorageMiB: z.number().int().min(1).max(16777216).default(10240),
+      }).strict().optional(),
       evictWhenFull: z.boolean().default(false),
       minIdleMs: z.number().int().nonnegative().safe().default(86_400_000),
     }).strict().optional(),
@@ -127,6 +132,8 @@ export const CallerRuntimeConfig = z
         config.operatorInstructions !== config.systemPrompt)
       context.addIssue({ code: 'custom', path: ['operatorInstructions'],
         message: 'operatorInstructions and systemPrompt must match when both are set' });
+    if (config.retention?.archive?.enabled && !config.fixedImageStorage)
+      context.addIssue({ code: 'custom', path: ['retention', 'archive'], message: 'archives require fixedImageStorage' });
     if (config.concurrency && !config.fixedImageStorage)
       context.addIssue({ code: z.ZodIssueCode.custom, path: ['concurrency'],
         message: 'concurrency requires fixedImageStorage for a shared enforced caller storage budget' });

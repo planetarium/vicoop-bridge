@@ -119,10 +119,11 @@ export async function runCallerState(args: {
     if (args.preparePrincipal !== undefined) await pool.prepare(args.preparePrincipal);
     const selected = args.inspectPrincipal === undefined ? undefined : await pool.store.findPrincipal(args.inspectPrincipal);
     const selectedPreparation = args.inspectPrincipal === undefined ? undefined : await pool.store.preparation(scopeDigest(config.agent_id, args.inspectPrincipal));
-    if (args.inspectPrincipal !== undefined && !selected && !selectedPreparation) throw new Error('unknown principal; legacy scopes without an observed identity cannot be looked up by principal');
+    if (args.inspectPrincipal !== undefined && !selected && !selectedPreparation && !pool.store.archive(scopeDigest(config.agent_id, args.inspectPrincipal))) throw new Error('unknown principal; legacy scopes without an observed identity cannot be looked up by principal');
     const target = args.deleteScope ?? args.recreateScope;
     if (target !== undefined) {
-      if (!ids.includes(target) && args.deleteScope !== undefined) await pool.store.cancelUnallocatedPreparation(target);
+      if (!ids.includes(target) && args.deleteScope !== undefined && pool.store.archive(target)) await pool.purgeDormantArchive(target);
+      else if (!ids.includes(target) && args.deleteScope !== undefined) await pool.store.cancelUnallocatedPreparation(target);
       else {
         if (!ids.includes(target)) throw new Error('unknown caller scope');
         await pool.remove(target, args.deleteScope !== undefined);
@@ -138,6 +139,8 @@ export async function runCallerState(args: {
           retainedScopes: (await pool.store.scopes()).length,
           maxScopes: options.maxScopes,
           namespace: pool.store.namespace,
+          archives: pool.store.archives().filter(a => args.inspectPrincipal === undefined || a.principalId === args.inspectPrincipal)
+            .map(({ id, bytes, expires }) => ({ id, bytes, expiresAt: new Date(expires).toISOString() })),
           ...(setup ? { setup } : {}),
           preparations: args.inspectPrincipal === undefined ? await pool.store.preparations() : selectedPreparation ? [{ id: scopeDigest(config.agent_id, args.inspectPrincipal), ...selectedPreparation }] : [],
           scopes: await Promise.all((args.inspectPrincipal !== undefined ? selected ? [selected] : [] : await pool.store.records()).map(async (record) => ({

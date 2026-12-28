@@ -416,7 +416,7 @@ caller at capacity to evict a caller last used at least three days ago.
   retention. An unconfirmed delivery
   survives restart and is shown as `unconfirmedFiles`. A lost acknowledgement
   can keep the slot occupied even if the recipient received the file.
-- Each removal permanently deletes the caller container and networks, its private
+- With archiving disabled, each removal permanently deletes the caller container and networks, its private
   workspace and session volumes, **all** context workspaces and session files,
   the fixed backing image/reservation, preparation state and caller identity
   record. Other scopes, the shared pool, shared volumes and host binds remain.
@@ -433,6 +433,87 @@ caller at capacity to evict a caller last used at least three days ago.
 - Starting this daemon upgrades the state manifest to version 9 so older
   binaries cannot ignore activity, delivery holds or unfinished removals.
   Preserve an offline backup before upgrading if a binary rollback is needed.
+
+### Local archives for returning callers
+
+On a Claude or Codex fixed-image installation, rebuild the pinned storage
+helper once with `vicoop-client container init claude --rebuild` (substitute
+`codex` for Codex and use the installation's original config). Configure
+the following `retention` object under `backends.<kind>.caller_runtime`.
+
+```json
+{
+  "expireAfterMs": 1209600000,
+  "evictWhenFull": true,
+  "minIdleMs": 259200000,
+  "archive": {
+    "enabled": true,
+    "expireAfterMs": 2592000000,
+    "maxStorageMiB": 10240
+  }
+}
+```
+
+This example reclaims scopes after 14 idle days or, at capacity, after at
+least five idle days. Archives are opt-in. Each successful backup starts its
+own 30-day retention clock. The default archive budget is 10 GiB **per
+state directory**, separate from the live pool budget. Both archive limits
+accept positive integers. Each uncompressed snapshot uses the full
+`storageMiB` even for a nearly empty workspace. Allow room for the next
+victim when another caller needs a slot to restore. An unexpired archive
+is never displaced to satisfy this budget.
+
+The daemon settles the caller's workers, stops its containers, detaches
+the idle ext4 image, checks its filesystem and copies the entire image.
+This includes the private workspace, all context workspaces and their
+session directories. Shared mounts and container tmpfs are excluded.
+The helper and the daemon verify the image against the source checksum
+before the daemon commits the archive reference and removal intent together.
+A failed backup, exhausted quota, full disk or unconfirmed cleanup keeps
+the original slot charged. Once removal has committed, startup verifies
+the archive again before finishing an interrupted removal.
+
+Files live at `<stateDirectory>/archives/<generation>.img` on the local
+Docker host. The directory is mode 0700 and files are mode 0600. The
+helper sees one bind-mounted file per operation. Keep the state directory
+on private storage outside Docker's pool and outside any shared mount.
+Docker Desktop or a local VM must share that path at the same absolute
+location. Remote Docker endpoints and legacy two-volume layouts are
+unsupported. Images contain raw filesystem data, including unused blocks.
+Use encrypted local storage where required.
+
+On return the daemon checks the authenticated scope, principal, agent,
+backend, pool, image size and context layout. Ordinary admission, setup,
+queue and Docker capacity limits still apply. The helper verifies and
+copies the image into a charged allocation. SQLite switches authority back
+to live storage before execution. An interrupted restore pins its archive
+past its original expiry while a reservation exists. Failed verification
+blocks execution. After successful restore `vicoop.runtime` reports
+`archiveRestored: true` and `conversationReset: true`. `workspaceRestored`
+indicates whether the requested workspace was restored (a new context gets
+its own fresh workspace). Claude's context-to-session IDs and Codex's
+context-to-thread IDs are in-memory worker mappings. Their on-disk session
+files survive, but both backends start a new conversation. Upgrade the
+bridge server for durable restore notices on blocking requests.
+
+`container list` includes archived scope IDs, byte counts and expiry.
+Dormant archives expire during daemon maintenance or admission. The next
+request then receives the ordinary workspace-reset notice. `container remove
+SCOPE` permanently purges that caller, including a dormant archive. Online
+removal still requires an idle scope. To stop making new backups while old
+archives remain, disable automatic eviction and idle expiration and keep
+`archive.enabled` set until those archives are restored, purged or expired.
+
+For recovery, stop the daemon and preserve the **entire** state directory
+(SQLite catalog, manifest and generation files) together with the original
+Docker pool. Restore a missing or corrupt generation from an independent
+backup at its recorded location with private permissions, restore compatible
+configuration, free disk space if necessary, then restart and retry. The
+daemon collects retired and interrupted staging files from its journal.
+Unknown files are never adopted and count against the archive budget.
+The first committed archive upgrades the manifest to version 10. A binary
+rollback requires a compatible offline snapshot. Local archives share the
+host's failure domain and expire by design.
 
 ## Offline administration
 

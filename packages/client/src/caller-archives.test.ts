@@ -1,0 +1,86 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { CallerArchives } from './caller-archives.js';
+import { CallerRuntimeConfig } from './caller-runtime-config.js';
+import { CallerRuntimeStore, scopeDigest } from './caller-runtime-store.js';
+import type { CallerStorage } from './caller-storage.js';
+
+test('verified archive is the only generation eligible for restore, expiry or collection', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'caller-archives-'));
+  const image = 'sha256:' + 'a'.repeat(64);
+  const opts = CallerRuntimeConfig.parse({ image, stateDirectory: dir, retention: { archive: { enabled: true, maxStorageMiB: 1 } },
+    fixedImageStorage: { image, poolVolume: 'pool', capacityMiB: 1024, reserveMiB: 64, reservationBoundary: 'docker-filesystem' } });
+  const store = new CallerRuntimeStore(dir, 'agent');
+  await store.lock();
+  t.after(async () => { await store.unlock(); await rm(dir, { recursive: true, force: true }); });
+  const id = scopeDigest('agent', 'alice');
+  const context = 'b'.repeat(64);
+  const bytes = Buffer.alloc(1048576, 'x');
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  const record = { uuid: randomUUID(), size: bytes.length, pool: 'pool' };
+  let fail: 'space' | 'checksum' | undefined;
+  const storage = { record: async () => record, async manage(action: string, scope: string, _signal: unknown, a: { path: string }) {
+    assert.equal(scope, id);
+    if (action === 'restore') { assert.deepEqual(await readFile(a.path), bytes); return; }
+    await writeFile(a.path, bytes);
+    if (fail === 'space') throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+    return fail === 'checksum' ? '0'.repeat(64) : digest;
+  } } as unknown as CallerStorage;
+  const archives = new CallerArchives(store, storage, opts);
+  await archives.initialize();
+  await store.reserve(id, 'claude', 'alice');
+  await store.markAllocationComplete(id);
+  await store.reserveContext(id, context, 2);
+  await store.markContextReady(id, context);
+  await store.setPreparation(id, 'v1', true);
+  await writeFile(join(dir, 'archives', 'operator-file'), 'x');
+  await assert.rejects(archives.save(id, 'capacity'), /quota/);
+  await rm(join(dir, 'archives', 'operator-file'));
+  for (fail of ['space', 'checksum'] as const) {
+    await assert.rejects(archives.save(id, 'expired'), /disk full|checksum/);
+    assert.equal(store.removal(id), undefined);
+    assert.equal(store.archive(id), undefined);
+    assert.equal(store.removable(id), true);
+  }
+  fail = undefined;
+  await archives.save(id, 'expired');
+  const a = store.archive(id)!;
+  assert.equal(store.removal(id), 'expired');
+  assert.equal((await stat(join(dir, 'archives', a.generation + '.img'))).mode & 0o777, 0o600);
+  assert.deepEqual(a.contexts, [context]);
+  store.expireArchive(id, a.expires + 1);
+  assert.deepEqual(store.archive(id), a, 'a removal in progress pins its recovery copy');
+  await store.forget(id);
+  await store.unlock();
+  await store.lock();
+  assert.deepEqual(store.archive(id), a);
+  assert.equal(store.archive(scopeDigest('agent', 'bob')), undefined);
+  await store.reserve(id, 'claude', 'alice');
+  store.expireArchive(id, a.expires + 1);
+  assert.deepEqual(store.archive(id), a, 'a restore in progress pins its recovery copy');
+  await archives.restore(a);
+  store.completeRestore(a);
+  assert.equal(store.archive(id), undefined);
+  assert.equal(store.workspaceReset(id), false);
+  assert.equal(await store.contextReady(id, context), true);
+  assert.deepEqual(await store.preparation(id), { version: 'v1', ready: true });
+  const receipt = store.restoreReceipt(id)!;
+  store.confirmStoredOutput(id, 'execution', randomUUID());
+  assert.equal(store.restoreReceipt(id), receipt);
+  store.confirmStoredOutput(id, 'execution', receipt);
+  assert.equal(store.restoreReceipt(id), undefined);
+  await archives.collect();
+  assert.deepEqual(await readdir(join(dir, 'archives')), []);
+  await archives.save(id, 'capacity');
+  const next = store.archive(id)!;
+  assert.notEqual(next.generation, a.generation);
+  await store.forget(id);
+  store.expireArchive(id, next.expires);
+  await archives.collect();
+  assert.equal(store.workspaceReset(id), true);
+  assert.deepEqual(await readdir(join(dir, 'archives')), []);
+});

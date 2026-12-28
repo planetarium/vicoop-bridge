@@ -63,7 +63,7 @@ function fixture(handle?: Backend['handle'], opts = {}) {
   const pool = {
     kind: 'claude',
     options: { ...options, ...opts },
-    store: { touch() {}, workspaceReset: () => false }, initialize: async () => [],
+    store: { touch() {}, restoreReceipt: () => undefined, workspaceReset: () => false }, initialize: async () => [],
     acquire: async (
       id: string,
       _signal?: AbortSignal,

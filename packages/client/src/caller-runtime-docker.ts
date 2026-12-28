@@ -1,4 +1,5 @@
 import type { RemovalReason } from './caller-runtime-store.js';
+import { CallerArchives, CallerArchiveUnavailableError } from './caller-archives.js';
 import { CallerDockerError, dockerOperation } from './caller-runtime-diagnostics.js';
 import { CallerStorage, CallerStorageHelperUnconfirmedError } from './caller-storage.js';
 import { randomUUID } from 'node:crypto';
@@ -46,6 +47,7 @@ export interface CallerContainer {
   recreated?: boolean;
   dockerId?: string;
   context?: string;
+  archiveRestored?: boolean;
 }
 
 // This pool owns containers, not executions. Callers hold a per-scope lease
@@ -55,6 +57,7 @@ export class DockerCallerRuntimePool {
   private readonly containers = new Map<string, CallerContainer>();
   private readonly run: AsyncDockerRun;
   private readonly storage: CallerStorage;
+  readonly archives: CallerArchives;
   private readonly isProviderEnvironment = providerEnvironmentCheck();
   private locked = false;
   private offline = false;
@@ -72,6 +75,7 @@ export class DockerCallerRuntimePool {
     this.store = new CallerRuntimeStore(options.stateDirectory, agentId);
     this.run = (args, options) => run(args, { timeoutMs: 10000, ...options });
     this.storage = new CallerStorage(options, this.store, this.run);
+    this.archives = new CallerArchives(this.store, this.storage, options);
   }
   private async command(args: string[], signal?: AbortSignal): Promise<string> {
     signal?.throwIfAborted();
@@ -132,6 +136,12 @@ export class DockerCallerRuntimePool {
       }
       let ids = await this.store.scopes();
       for (const id of ids) await this.storage.reconcile(id);
+      if (this.options.retention?.archive?.enabled || this.store.archiveFiles().length || this.store.archives().length) {
+        if (reconcile && this.store.archives().length && !this.options.retention?.archive?.enabled)
+          throw new Error('existing caller archives require their original archive configuration');
+        await this.archives.initialize();
+        if (reconcile) await this.archives.collect();
+      }
       if (this.options.fixedImageStorage) await this.storage.initialize();
       for (const id of ids) {
         const record = await this.store.fixedStorage(id);
@@ -412,7 +422,7 @@ export class DockerCallerRuntimePool {
     }
   }
   private async validateSharedBinds(signal?: AbortSignal): Promise<void> {
-    if (!this.options.sharedBinds.length) return;
+    if (!this.options.sharedBinds.length && !this.options.retention?.archive?.enabled) return;
     // A remote daemon's filesystem cannot be canonicalized on this host.
     // When a context is selected, let Docker resolve the effective endpoint;
     // environment-variable precedence can differ between CLI versions.
@@ -428,6 +438,10 @@ export class DockerCallerRuntimePool {
       try {
         if (await realpath(source) !== source || !(await stat(source)).isDirectory())
           throw new Error('noncanonical source');
+        const state = this.store.directory;
+        const archives = state + '/archives';
+        if (source === archives || source.startsWith(archives + '/') || archives.startsWith(source + '/'))
+          throw new Error('shared bind overlaps private caller archives');
       } catch (cause) {
         throw new Error(`shared bind source must be an existing canonical directory (no symlink components): ${source}`, { cause });
       }
@@ -557,6 +571,18 @@ export class DockerCallerRuntimePool {
       throw new CallerEnvironmentPendingError();
     return this.acquireContainer(id, signal, principalId, onReserved, onMutation);
   }
+  async preflightArchive(id: string, principalId?: string, signal?: AbortSignal) {
+    this.store.expireArchive(id, Date.now());
+    const a = this.store.archive(id);
+    if (!a) return;
+    if (!this.options.retention?.archive?.enabled || a.principalId !== principalId || a.kind !== this.kind ||
+        a.pool !== this.options.fixedImageStorage?.poolVolume || a.bytes !== this.options.storageMiB * 1048576 ||
+        (a.contexts.length && !this.options.concurrency) || a.contexts.length > this.options.maxContexts)
+      throw new CallerArchiveUnavailableError();
+    try { await this.archives.verify(a, signal); }
+    catch (error) { signal?.throwIfAborted(); throw new CallerArchiveUnavailableError(error); }
+    return a;
+  }
   private async acquireContainer(
     id: string,
     signal?: AbortSignal,
@@ -577,11 +603,18 @@ export class DockerCallerRuntimePool {
     await this.validateSharedBinds(signal);
     const name = this.name(id);
     if (this.store.removal(id)) throw new Error('caller removal must finish first');
+    const expectedArchive = await this.preflightArchive(id, principalId, signal);
     const fresh = await this.store.reserve(id, this.kind, principalId, true); // reserve before the first Docker mutation
-    if (!fresh && await this.store.reservationPending(id))
+    const archive = this.store.archive(id);
+    if (archive?.generation !== expectedArchive?.generation) {
+      if (fresh) await this.store.forget(id, true);
+      throw new Error('caller archive generation changed during admission');
+    }
+    const pending = !fresh && await this.store.reservationPending(id);
+    if (pending && !archive)
       throw new CallerReservationUnconfirmedError();
     let info;
-    if (fresh) {
+    if (fresh || pending) {
       // Inspect every resource before the first mutation. A rejected reservation
       // must not turn orphan resources into a valid retained scope on restart.
       try {
@@ -591,10 +624,14 @@ export class DockerCallerRuntimePool {
             (this.options.fixedImageStorage && await this.volumeExists(id, 'storage', signal)) ||
             await this.networkExists(id, undefined, signal))
           throw new CallerOrphanedResourcesError();
-        if (this.options.fixedImageStorage) await this.storage.reserve(id);
+        if (archive) for (const context of archive.contexts) {
+          if (await this.inspect(this.name(id, context), signal) || await this.networkExists(id, undefined, signal, context))
+            throw new CallerOrphanedResourcesError();
+        }
+        if (this.options.fixedImageStorage && !(await this.store.fixedStorage(id))) await this.storage.reserve(id, archive?.uuid);
         await this.store.confirmReservation(id);
       } catch (error) {
-        try { await this.store.forget(id, true); }
+        try { if (fresh) await this.store.forget(id, true); }
         catch { throw new CallerReservationUnconfirmedError(error); }
         throw error;
       }
@@ -609,16 +646,29 @@ export class DockerCallerRuntimePool {
     if (this.options.fixedImageStorage) {
       if (info) await this.validate(info, id, signal);
       onMutation?.();
-      await this.storage.manage(fresh ? 'create' : 'attach', id, signal);
+      if (archive) {
+        if (info) throw new Error('unexpected container during archive restore');
+        try { await this.archives.restore(archive, signal); }
+        catch (error) {
+          if (error instanceof CallerStorageHelperUnconfirmedError) throw error;
+          signal?.throwIfAborted();
+          throw new CallerArchiveUnavailableError(error);
+        }
+      } else await this.storage.manage(fresh ? 'create' : 'attach', id, signal);
     }
     if (!info) {
       for (const suffix of this.storageSuffixes()) {
         const volume = `${name}-${suffix}`;
         if (!(await this.volumeExists(id, suffix, signal))) {
-          if (!fresh) throw new CallerStorageMissingError();
+          if (!fresh && !archive) throw new CallerStorageMissingError();
           await command(['volume', 'create', ...this.labelArgs(id),
             ...(this.options.fixedImageStorage ? ['--opt', 'type=ext4', '--opt', `device=${await this.storage.device(id)}`, '--opt', 'o=rw,nodev,nosuid,nodiscard'] : []), volume]);
         }
+      }
+      if (archive) {
+        if (!(await this.volumeExists(id, 'storage', signal))) throw new CallerStorageMissingError();
+        await this.validateVolumeConsumers(`${name}-storage`, undefined, signal);
+        this.store.completeRestore(archive);
       }
       if (!fresh && !recoverIncomplete && !(await this.store.allocationComplete(id)))
         throw new CallerAllocationIncompleteError();
@@ -653,7 +703,7 @@ export class DockerCallerRuntimePool {
     await this.checkStorage(id, signal);
     signal?.throwIfAborted();
     await this.store.markAllocationComplete(id);
-    const container = { id, name, recovered, restarted, recreated, dockerId: info.Id };
+    const container = { id, name, recovered, restarted, recreated, dockerId: info.Id, archiveRestored: !!archive };
     this.containers.set(id, container);
     return container;
   }
@@ -727,6 +777,7 @@ export class DockerCallerRuntimePool {
     this.allocationTails.set(id, tail);
     await previous;
     let recovered = false;
+    let archiveRestored = false;
     try {
       signal.throwIfAborted();
       if (this.quarantinedScopes.has(id)) throw new CallerScopeCleanupUnconfirmedError();
@@ -734,7 +785,8 @@ export class DockerCallerRuntimePool {
       if (!this.preparedScopes.has(id)) {
         let mutated = false;
         try {
-          await this.acquire(id, signal, principalId, onReserved, () => { mutated = true; });
+          const scope = await this.acquire(id, signal, principalId, onReserved, () => { mutated = true; });
+          archiveRestored = !!scope.archiveRestored;
           await this.stop(id);
           this.preparedScopes.add(id);
         } catch (error) {
@@ -785,7 +837,7 @@ export class DockerCallerRuntimePool {
     info = await this.inspect(name, signal);
     await this.validate(info, id, signal, context);
     await this.command(['exec', '--user', '0', name, '/bin/sh', '-c', brokerFirewallScript()], signal);
-    return { id, context, name, dockerId: info.Id, recovered };
+    return { id, context, name, dockerId: info.Id, recovered, archiveRestored };
   }
 
   /** Called only after this context's backend/helper work has settled. */
@@ -885,10 +937,21 @@ export class DockerCallerRuntimePool {
     }
   }
   // Both administration paths hold the same exclusive state owner lock.
+  async purgeDormantArchive(id: string) {
+    const archive = this.store.archive(id);
+    if (!archive || (await this.store.scopes()).includes(id)) throw new Error('archive is in use');
+    this.store.discardArchive(id);
+    if (await this.store.preparation(id)) await this.store.cancelUnallocatedPreparation(id);
+    await this.archives.unlink(archive.generation);
+  }
   async remove(id: string, deleteData: boolean, reason: RemovalReason = 'operator'): Promise<void> {
     if (!this.locked) throw new Error('caller pool is not initialized');
     if (deleteData && this.store.hasUndeliveredFiles(id)) throw new Error('Scope has unconfirmed file delivery');
     if (this.store.removal(id) && !deleteData) throw new Error('caller removal must finish first');
+    const archive = this.store.archive(id);
+    if (archive && reason !== 'operator') await this.archives.verify(archive);
+    if (archive && !deleteData) throw new Error('caller archive recovery must finish before recreation');
+    if (archive && reason === 'operator') await this.store.beginOperatorPurge(id);
     const contexts = await this.store.contexts(id);
     if (deleteData && contexts.length) await this.store.beginRemoval(id, reason);
     for (const context of contexts) await this.stopContext(id, context, true);
@@ -944,6 +1007,11 @@ export class DockerCallerRuntimePool {
 
   private async finishRemoval(id: string): Promise<void> {
     const reason = this.store.removal(id);
+    const archive = this.store.archive(id);
+    if (archive && reason === 'operator') {
+      await this.archives.unlink(archive.generation);
+      this.store.discardArchive(id);
+    }
     // Log before the final commit so even a crash at the commit boundary is auditable.
     console.warn('Caller scope removal:', JSON.stringify({ scope: id, reason, resources: 'absent' }));
     await this.store.forget(id);

@@ -45,6 +45,7 @@ import {
 } from './caller-context.js';
 import {
   EXECUTION_MARKER_KEY, markMessageRequest, noteArtifactsChanged, supportsExecutionMarking, dispatchMetadata,
+  workspaceNotice,
 } from './execution-marker.js';
 import { ArtifactResidencyGate, sharedArtifactIngestGate } from './artifact-ingest-gate.js';
 import {
@@ -797,7 +798,7 @@ export class WSForwardingExecutor extends AgentExecutor {
         }
         return false;
       }
-      resetMetadataChanged = (task.metadata?.['vicoop.runtime'] as { workspaceReset?: boolean })?.workspaceReset === true;
+      resetMetadataChanged = !!workspaceNotice(task.metadata);
       task.metadata = dispatchMetadata(task.metadata, executionId);
       if (executionId !== undefined) delete task.artifacts;
       this.abortControllers.set(taskId, ac);
@@ -1223,10 +1224,9 @@ export class WSForwardingExecutor extends AgentExecutor {
         }
         // Only a consumed notice can be reflected in the blocking response.
         const receipt = outputReceipts.get(event);
-        if (receipt && executionScope && (event.metadata?.['vicoop.runtime'] as { workspaceReset?: boolean })?.workspaceReset === true) {
-          task.metadata = { ...task.metadata, 'vicoop.runtime': {
-            workspaceReset: true, workspaceRestored: false, conversationReset: true,
-          } };
+        const notice = workspaceNotice(event.metadata);
+        if (receipt && executionScope && notice) {
+          task.metadata = { ...task.metadata, 'vicoop.runtime': notice };
           resetMetadataChanged = true;
         }
         const metadataUpdate = resetMetadataChanged ? { metadata: task.metadata } : {};

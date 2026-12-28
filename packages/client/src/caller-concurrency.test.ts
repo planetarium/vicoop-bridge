@@ -21,7 +21,7 @@ function fixture(kind: 'claude' | 'codex', overrides = {}, beforeFactory?: () =>
   const options = CallerRuntimeConfig.parse({ image: `sha256:${'a'.repeat(64)}`, stateDirectory: '/fixture',
     fixedImageStorage: { image: `sha256:${'b'.repeat(64)}`, poolVolume: 'pool', capacityMiB: 4096, reserveMiB: 64, reservationBoundary: 'docker-filesystem' },
     concurrency: { perCaller: 2, global: 2 }, ...overrides });
-  const pool = { kind, options, store: { touch() {}, workspaceReset: () => false }, initialize: async () => [], close: async () => {},
+  const pool = { kind, options, store: { touch() {}, restoreReceipt: () => undefined, workspaceReset: () => false }, initialize: async () => [], close: async () => {},
     acquireContext: async (id: string, context: string, _signal: AbortSignal, _principal: string, retained: () => void) => {
       retained(); return { id, context, name: context, recovered: false };
     },

@@ -5,6 +5,7 @@ import { hostname } from 'node:os';
 import {
   chmod,
   mkdir,
+  open,
   readFile,
   writeFile,
   unlink,
@@ -22,6 +23,14 @@ import {
 
 const RemovalReason = z.enum(['expired', 'capacity', 'operator']);
 export type RemovalReason = z.infer<typeof RemovalReason>;
+const Archive = z.object({
+  id: z.string().regex(/^[a-f0-9]{64}$/), principalId: z.string().min(1), kind: z.enum(['claude','codex']),
+  namespace: z.string(), generation: z.string().uuid(), uuid: z.string().uuid(), pool: z.string(),
+  bytes: z.number().int().positive().safe(), digest: z.string().regex(/^[a-f0-9]{64}$/),
+  expires: z.number().int().positive().safe(), contexts: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(4096),
+  preparation: z.string().min(1).max(128).optional(),
+}).strict();
+export type CallerArchive = z.infer<typeof Archive>;
 
 export class CallerContextCapacityError extends Error {
   constructor() { super('Retained caller context capacity reached'); }
@@ -207,7 +216,7 @@ export class CallerRuntimeStore {
     const databasePath = join(this.directory, 'state.sqlite');
     const Manifest = z
       .object({
-        version: z.union([z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(6), z.literal(7), z.literal(8), z.literal(9)]),
+        version: z.union([z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(6), z.literal(7), z.literal(8), z.literal(9), z.literal(10)]),
         agentId: z.literal(this.agentId),
         host: z.literal(hostname()),
         migration: z.literal('json').optional(),
@@ -336,6 +345,9 @@ export class CallerRuntimeStore {
       CREATE TABLE IF NOT EXISTS scope_activity (id TEXT PRIMARY KEY, used INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS scope_removals (id TEXT PRIMARY KEY, reason TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS workspace_resets (id TEXT PRIMARY KEY, receipt TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS scope_archives (id TEXT PRIMARY KEY, record TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS archive_files (generation TEXT PRIMARY KEY, scope TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS workspace_restores (id TEXT PRIMARY KEY, receipt TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS file_deliveries (id TEXT NOT NULL, execution TEXT NOT NULL, receipt TEXT PRIMARY KEY);
     `);
     for (const row of db.prepare('SELECT scope, context FROM caller_contexts').all()) {
@@ -373,12 +385,74 @@ export class CallerRuntimeStore {
   hasUndeliveredFiles(id: string): boolean {
     return !!this.db().prepare('SELECT id FROM file_deliveries WHERE id = ? LIMIT 1').get(id);
   }
+  archive(id: string): CallerArchive | undefined {
+    const row = this.db().prepare('SELECT record FROM scope_archives WHERE id=?').get(id);
+    if (!row) return;
+    const a = Archive.parse(JSON.parse(z.object({ record: z.string() }).parse(row).record));
+    if (a.id !== id || a.namespace !== this.namespace || scopeDigest(this.agentId, a.principalId) !== id)
+      throw new Error('archive identity mismatch');
+    return a;
+  }
+  archives(): CallerArchive[] {
+    return this.db().prepare('SELECT id FROM scope_archives ORDER BY id').all()
+      .map(row => this.archive(z.object({ id: z.string() }).parse(row).id)!);
+  }
+  trackArchiveFile(generation: string, scope: string) {
+    this.db().prepare('INSERT INTO archive_files VALUES (?,?)').run(z.string().uuid().parse(generation), scope);
+  }
+  archiveFiles(): string[] {
+    return this.db().prepare('SELECT generation FROM archive_files WHERE scope NOT IN (SELECT id FROM storage_helpers)').all()
+      .map(row => z.object({ generation: z.string().uuid() }).parse(row).generation);
+  }
+  forgetArchiveFile(generation: string) {
+    this.db().prepare('DELETE FROM archive_files WHERE generation=?').run(generation);
+  }
+  async commitArchive(archive: CallerArchive, reason: Exclude<RemovalReason, 'operator'>, signal?: AbortSignal) {
+    await this.advanceManifest(10);
+    signal?.throwIfAborted();
+    const db = this.db();
+    const scope = this.validateRecord(db.prepare('SELECT * FROM scopes WHERE id=?').get(archive.id), archive.id);
+    if (!this.removable(scope.id) || archive.namespace !== scope.namespace ||
+        archive.principalId !== scope.principalId || archive.kind !== scope.kind) throw new Error('scope changed during backup');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('INSERT INTO scope_archives VALUES (?,?)').run(scope.id, JSON.stringify(Archive.parse(archive)));
+      db.prepare('INSERT INTO scope_removals VALUES (?,?)').run(scope.id, reason);
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
+  discardArchive(id: string) {
+    this.db().prepare('DELETE FROM scope_archives WHERE id=?').run(id);
+  }
+  expireArchive(id: string, now: number) {
+    const a = this.archive(id);
+    if (a && a.expires <= now && !this.db().prepare('SELECT id FROM scopes WHERE id=?').get(id)) {
+      this.discardArchive(id);
+    }
+  }
+  completeRestore(archive: CallerArchive) {
+    const db = this.db();
+    if (this.archive(archive.id)?.generation !== archive.generation) throw new Error('restore generation changed');
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const key of archive.contexts)
+        db.prepare('INSERT INTO caller_contexts VALUES (?,?,1)').run(archive.id, key);
+      db.prepare('INSERT INTO completed_allocations VALUES (?)').run(archive.id);
+      if (archive.preparation)
+        db.prepare('INSERT OR IGNORE INTO preparations VALUES (?,?,1)').run(archive.id, archive.preparation);
+      db.prepare('DELETE FROM workspace_resets WHERE id=?').run(archive.id);
+      db.prepare('INSERT OR REPLACE INTO workspace_restores VALUES (?,?)').run(archive.id, randomUUID());
+      this.discardArchive(archive.id);
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  }
   holdFileDelivery(id: string, execution: string): string {
     const receipt = randomUUID();
     this.db().prepare('INSERT INTO file_deliveries VALUES (?, ?, ?)').run(id, execution, receipt);
     return receipt;
   }
   confirmStoredOutput(id: string, execution: string, receipt: string): void {
+    this.db().prepare('DELETE FROM workspace_restores WHERE id = ? AND receipt = ?').run(id, receipt);
     this.db().prepare('DELETE FROM file_deliveries WHERE id = ? AND execution = ? AND receipt = ?').run(id, execution, receipt);
     this.db().prepare('DELETE FROM workspace_resets WHERE id = ? AND receipt = ?').run(id, receipt);
   }
@@ -391,8 +465,16 @@ export class CallerRuntimeStore {
     await this.enableRetentionTracking();
     this.db().prepare('INSERT OR IGNORE INTO scope_removals VALUES (?, ?)').run(id, reason);
   }
+  async beginOperatorPurge(id: string) {
+    await this.beginRemoval(id, 'operator');
+    this.db().prepare("UPDATE scope_removals SET reason='operator' WHERE id=?").run(id);
+  }
   workspaceReset(id: string): boolean {
     return !!this.db().prepare('SELECT id FROM workspace_resets WHERE id = ?').get(id);
+  }
+  restoreReceipt(id: string): string | undefined {
+    const row = this.db().prepare('SELECT receipt FROM workspace_restores WHERE id=?').get(id);
+    return row ? z.object({ receipt: z.string().uuid() }).parse(row).receipt : undefined;
   }
   resetReceipt(id: string): string {
     return z.object({ receipt: z.string().uuid() }).parse(
@@ -401,8 +483,11 @@ export class CallerRuntimeStore {
   private async atomicWrite(path: string, value: unknown): Promise<void> {
     const next = join(this.directory, `.record-${randomUUID()}`);
     try {
-      await writeFile(next, JSON.stringify(value), { mode: 0o600, flag: 'wx' });
+      const fd = await open(next, 'wx', 0o600);
+      try { await fd.writeFile(JSON.stringify(value)); await fd.sync(); } finally { await fd.close(); }
       await rename(next, path);
+      const dir = await open(this.directory, 'r');
+      try { await dir.sync(); } finally { await dir.close(); }
     } finally {
       await rm(next, { force: true });
     }
@@ -460,6 +545,7 @@ export class CallerRuntimeStore {
             id,
           );
       } else {
+        this.expireArchive(id, Date.now());
         db.prepare(
           'INSERT INTO scopes (id, kind, namespace, agentId, principalId) VALUES (?, ?, ?, ?, ?)',
         ).run(
@@ -589,6 +675,7 @@ export class CallerRuntimeStore {
     db.exec('BEGIN IMMEDIATE');
     try {
       db.prepare('INSERT OR REPLACE INTO workspace_resets SELECT id, ? FROM scope_removals WHERE id = ?').run(randomUUID(), id);
+      db.prepare('DELETE FROM workspace_restores WHERE id=?').run(id);
       db.prepare('DELETE FROM scope_removals WHERE id = ?').run(id);
       db.prepare('DELETE FROM scope_activity WHERE id = ?').run(id);
       db.prepare('DELETE FROM file_deliveries WHERE id = ?').run(id);

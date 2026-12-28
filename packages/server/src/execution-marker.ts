@@ -32,11 +32,18 @@ export function withExecutionMarker(
   return Object.keys(rest).length > 0 ? rest : undefined;
 }
 
-// Reset notices describe a specific execution. Clear a previous turn's notice
-// in the same write that publishes the new dispatch to polling clients.
+// Accept only the runtime fields understood by blocking and polling clients.
+export function workspaceNotice(metadata: Record<string, unknown> | undefined) {
+  const runtime = metadata?.['vicoop.runtime'] as Record<string, unknown> | undefined;
+  if (runtime?.workspaceReset === true) return { workspaceReset: true, workspaceRestored: false, conversationReset: true };
+  if (runtime?.archiveRestored === true)
+    return { archiveRestored: true, workspaceRestored: runtime.workspaceRestored === true, conversationReset: true };
+}
+// Notices describe a specific execution. Clear the previous turn's notice in
+// the same write that publishes the new dispatch to polling clients.
 export function dispatchMetadata(metadata: Record<string, unknown> | undefined, executionId: string | undefined) {
   const next = withExecutionMarker(metadata, executionId);
-  if (next && (next['vicoop.runtime'] as { workspaceReset?: boolean })?.workspaceReset === true)
+  if (next && workspaceNotice(next))
     delete next['vicoop.runtime'];
   return next;
 }

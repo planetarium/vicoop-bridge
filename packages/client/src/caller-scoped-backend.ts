@@ -1,4 +1,5 @@
 import { listenCallerAdmin } from './caller-runtime-control.js';
+import { CallerArchiveUnavailableError } from './caller-archives.js';
 import type { RemovalReason } from './caller-runtime-store.js';
 import { managedDelivery } from './managed-files.js';
 import { cancelRuntime, cancellationSource, observeCancellation } from './runtime-cancellation.js';
@@ -87,6 +88,7 @@ export class CallerScopedBackend implements Backend {
   async list() {
     const records = await this.pool.store.records();
     return { namespace: this.pool.store.namespace, retainedScopes: records.length, maxScopes: this.pool.options.maxScopes,
+      archives: this.pool.store.archives().map(({ id, bytes, expires }) => ({ id, bytes, expiresAt: new Date(expires).toISOString() })),
       preparations: await this.pool.store.preparations(),
       scopes: await Promise.all(records.map(async record => ({
         ...record, ...await this.pool.describe(record.id), preparation: await this.pool.store.preparation(record.id),
@@ -122,7 +124,12 @@ export class CallerScopedBackend implements Backend {
       .sort((a, b) => a.used - b.used || a.id.localeCompare(b.id));
   }
   async removeIdle(id: string): Promise<void> {
-    return this.serialize(() => this.removeEligible(id, 'operator'));
+    return this.serialize(async () => {
+      if (!this.entries.has(id) && this.pool.store.archive(id)) {
+        this.removing.add(id);
+        try { await this.pool.purgeDormantArchive(id); } finally { this.removing.delete(id); }
+      } else await this.removeEligible(id, 'operator');
+    });
   }
   private async removeEligible(id: string, reason: RemovalReason, signal?: AbortSignal): Promise<void> {
     const entry = this.entries.get(id);
@@ -144,12 +151,25 @@ export class CallerScopedBackend implements Backend {
         worker.close();
         await within(worker.settle(), 15000);
       }
-      await this.pool.store.beginRemoval(id, reason);
+      if (reason !== 'operator' && this.pool.options.retention?.archive?.enabled) {
+        await this.pool.stop(id);
+        entry.contextWorkers.clear();
+        entry.worker = undefined;
+        entry.dockerId = undefined;
+        entry.contexts.clear();
+        entry.recovered = true;
+        // Original storage remains authoritative until the archive and removal
+        // journal commit in one transaction.
+        dismantling = false;
+        await this.pool.archives.save(id, reason, signal ?? this.shutdown.signal);
+        dismantling = true;
+      } else await this.pool.store.beginRemoval(id, reason);
       await this.pool.remove(id, true, reason);
       this.entries.delete(id);
       this.warnCapacity();
     } catch (error) {
-      if (dismantling) entry.quarantined = true;
+      if (dismantling || error instanceof CallerStorageHelperUnconfirmedError || this.pool.store.removal(id))
+        entry.quarantined = true;
       console.warn('Caller scope removal unconfirmed:', JSON.stringify({ scope: id, reason }));
       throw error;
     } finally {
@@ -159,9 +179,12 @@ export class CallerScopedBackend implements Backend {
   }
   private scheduleExpiry() {
     const timeout = this.pool.options.retention?.expireAfterMs;
-    if (!timeout || this.stopped) return;
+    const archive = this.pool.options.retention?.archive;
+    if ((!timeout && !archive?.enabled) || this.stopped) return;
     this.expiry = setTimeout(() => {
       void this.serialize(async () => {
+        if (archive?.enabled) await this.pool.archives.collect();
+        if (!timeout) return;
         for (const { id } of this.candidates(timeout)) {
           const entry = this.entries.get(id);
           const used = this.pool.store.lastUsed(id);
@@ -169,8 +192,8 @@ export class CallerScopedBackend implements Backend {
             try { await this.removeEligible(id, 'expired'); } catch { /* Charged until recovery. */ }
           }
         }
-      }).finally(() => this.scheduleExpiry()).catch(() => {});
-    }, Math.min(timeout, 60_000));
+      }).finally(() => this.scheduleExpiry()).catch(() => console.warn('Caller archive maintenance failed'));
+    }, Math.min(timeout ?? 60_000, archive?.enabled ? archive.expireAfterMs : 60_000, 60_000));
     this.expiry.unref();
   }
   private entry(recovered = false): Entry {
@@ -409,6 +432,14 @@ export class CallerScopedBackend implements Backend {
           const resolved = await this.resolveInputs(task, emit, waiting);
           if (!resolved) return;
           task = resolved;
+          if (opts.retention.archive?.enabled) {
+            try { await this.pool.preflightArchive(id, task.executionScope!.principalId, waiting); }
+            catch {
+              waiting.throwIfAborted();
+              this.fail(task, emit, 'runtime_archive_unavailable', new CallerArchiveUnavailableError().message);
+              return;
+            }
+          }
           for (const candidate of this.candidates(opts.retention.minIdleMs)) {
             waiting.throwIfAborted();
             if (this.entries.has(id) || this.entries.size < opts.maxScopes) break;
@@ -551,6 +582,7 @@ export class CallerScopedBackend implements Backend {
         () => { acquired = true; }, // Mutations require cleanup even if acquisition fails.
       );
       acquired = true;
+      if (container.archiveRestored) entry.recovered = true;
       controller.signal.throwIfAborted();
       phase = 'backend-initialization';
       if ((container.restarted || container.recreated || container.dockerId !== entry.dockerId) && entry.worker) {
@@ -573,8 +605,7 @@ export class CallerScopedBackend implements Backend {
         } });
         resuming = false;
       }
-      if (this.pool.store.workspaceReset(id)) this.notifyReset(id, task, emit);
-      else if (entry.recovered && !entry.contexts.has(context)) {
+      if (!this.notifyWorkspace(id, task, emit, true) && entry.recovered && !entry.contexts.has(context)) {
         emit({
           type: 'task.status',
           taskId: task.taskId,
@@ -671,6 +702,10 @@ export class CallerScopedBackend implements Backend {
       }
       if (error instanceof CallerEnvironmentPendingError) {
         this.fail(task, emit, 'runtime_setup_pending', 'Your environment is awaiting setup. Ask the operator to complete container setup before retrying.');
+        return;
+      }
+      if (!entry.quarantined && error instanceof CallerArchiveUnavailableError) {
+        this.fail(task, emit, 'runtime_archive_unavailable', error.message);
         return;
       }
       if (error instanceof CallerStorageHelperUnconfirmedError) {
@@ -800,6 +835,7 @@ export class CallerScopedBackend implements Backend {
       acquired = true; // Persisted context intent determines what cleanup may touch.
       const container = await this.pool.acquireContext(id, context, controller.signal,
         task.executionScope!.principalId, () => this.markRetained(entry));
+      if (container.archiveRestored) entry.recovered = true;
       controller.signal.throwIfAborted();
       phase = 'backend-initialization';
       worker = entry.contextWorkers.get(context);
@@ -809,8 +845,7 @@ export class CallerScopedBackend implements Backend {
         entry.contextWorkers.set(context, worker);
       }
       // A sibling may have acknowledged the reset while the factory was waiting.
-      if (this.pool.store.workspaceReset(id)) this.notifyReset(id, task, emit);
-      else if (created) emit({ type: 'task.status', taskId: task.taskId,
+      if (!this.notifyWorkspace(id, task, emit, container.recovered) && created) emit({ type: 'task.status', taskId: task.taskId,
         status: { state: 'working', timestamp: new Date().toISOString() },
         metadata: { 'vicoop.runtime': { workspaceMode: 'context', workspaceRestored: container.recovered,
           conversationReset: entry.recovered || entry.contexts.has(context), legacyWorkspace: '/caller-workspace' } } });
@@ -861,6 +896,10 @@ export class CallerScopedBackend implements Backend {
           error instanceof CallerAllocationIncompleteError || error instanceof CallerStorageMissingError)
         entry.quarantined = true;
       const quarantined = entry.quarantined || entry.failedContexts.has(context);
+      if (!quarantined && error instanceof CallerArchiveUnavailableError) {
+        this.fail(task, emit, 'runtime_archive_unavailable', error.message);
+        return;
+      }
       this.fail(task, emit,
         quarantined ? 'runtime_quarantined' : (error instanceof CallerQueueFullError || error instanceof CallerContextCapacityError) ? 'runtime_capacity' :
           error instanceof CallerEnvironmentPendingError ? 'runtime_setup_pending' :
@@ -886,13 +925,24 @@ export class CallerScopedBackend implements Backend {
   }
   holdFileDelivery(id: string, execution: string) { return this.pool.store.holdFileDelivery(id, execution); }
   confirmStoredOutput(id: string, execution: string, receipt: string) { this.pool.store.confirmStoredOutput(id, execution, receipt); }
-  private notifyReset(id: string, task: TaskAssignFrame, emit: Emit) {
+  private notifyWorkspace(id: string, task: TaskAssignFrame, emit: Emit, workspaceRestored: boolean) {
+    const receipt = this.pool.store.restoreReceipt(id);
+    if (receipt) {
+      emit({ type: 'task.status', taskId: task.taskId, callerOutputId: receipt,
+        status: { state: 'working', timestamp: new Date().toISOString(), message: {
+          role: 'agent', messageId: `${task.executionId}-archive-restored`,
+          parts: [{ kind: 'text', text: 'Your saved caller files were restored. This request starts a new conversation.' }],
+        } }, metadata: { 'vicoop.runtime': { archiveRestored: true, workspaceRestored, conversationReset: true } } });
+      return true;
+    }
+    if (!this.pool.store.workspaceReset(id)) return false;
     emit({ type: 'task.status', taskId: task.taskId, callerOutputId: this.pool.store.resetReceipt(id),
       status: { state: 'working', timestamp: new Date().toISOString(), message: {
         role: 'agent', messageId: `${task.executionId}-workspace-reset`,
         parts: [{ kind: 'text', text: 'Your previous workspace was removed. This request starts with a new workspace.' }],
       } },
       metadata: { 'vicoop.runtime': { workspaceReset: true, workspaceRestored: false, conversationReset: true } } });
+    return true;
   }
   stop() {
     this.stopped = true;

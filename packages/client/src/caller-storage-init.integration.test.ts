@@ -1,4 +1,4 @@
-import { formatFederatedPrincipal } from '@vicoop-bridge/protocol';
+import { formatFederatedPrincipal, type UpFrame } from '@vicoop-bridge/protocol';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -7,6 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runCallerContainerInit } from './caller-container-init.js';
 import { DockerCallerRuntimePool } from './caller-runtime-docker.js';
+import { CallerScopedBackend } from './caller-scoped-backend.js';
+import { CallerRuntimeConfig, type CallerRuntimeOptions } from './caller-runtime-config.js';
 import { scopeDigest } from './caller-runtime-store.js';
 import { runDockerCommand } from './docker-command.js';
 import { createLogger } from './logger.js';
@@ -134,6 +136,7 @@ USER node
     assert.equal(pool.store.workspaceReset(id), true);
     await pool.close(); pool = undefined;
     // Probe space is returned; a subsequent initializer can still allocate it.
+    if (principal === 'alice') await exerciseArchive(runtime, join(dir, 'archive-state'), command);
     await runCallerContainerInit({ ...options, kind: 'codex', configPath: paths[1] });
     // Rejected new policy must not publish an unusable immutable pool.
     const legacyPath = join(dir, 'legacy-pool.json');
@@ -176,3 +179,81 @@ USER node
     } else console.error(`Initialization test recovery state retained: ${dir}; pools: ${storagePool}, ${legacyPool}`);
   }
 });
+
+// Drive the authenticated request/admission path with real private ext4
+// storage and a fixture worker that reads/writes as the unprivileged caller.
+async function exerciseArchive(runtime: CallerRuntimeOptions, stateDirectory: string,
+  command: (args: string[]) => Promise<string>) {
+  const options = CallerRuntimeConfig.parse({ ...runtime, stateDirectory, maxScopes: 1, concurrency: { perCaller: 2 },
+    retention: { evictWhenFull: true, minIdleMs: 0, archive: { enabled: true, maxStorageMiB: 128 } } });
+  const agent = 'archive-integration';
+  let pool = new DockerCallerRuntimePool('claude', options, agent);
+  const makeBackend = () => new CallerScopedBackend(agent, pool, async initial => {
+    let container = initial;
+    return { healthy: () => true, settle: async () => {}, close() {}, bindContainer(c) { container = c; },
+      backend: { name: 'fixture', async handle(task, emit) {
+        const expected = task.executionScope!.principalId + '/' + task.contextId;
+        const result = await command(['exec', '--user', '1000:1000', container.name, 'node', '-e',
+          `const fs=require('fs'), assert=require('assert/strict');
+           for (const path of ['/workspace/marker', '/data/sessions/claude/config/marker']) {
+             if (process.argv[1] === 'write') fs.writeFileSync(path, process.argv[2], {flag:'wx'});
+             assert.equal(fs.readFileSync(path,'utf8'),process.argv[2]);
+           }
+           console.log('ok')`, task.taskId.startsWith('write') ? 'write' : 'read', expected]);
+        assert.equal(result, 'ok');
+        emit({ type: 'task.complete', taskId: task.taskId, status: { state: 'completed' } });
+      } } };
+  });
+  let backend = makeBackend();
+  const request = async (principalId: string, contextId: string, operation: string) => {
+    const frames: UpFrame[] = [];
+    await backend.handle({ type: 'task.assign', taskId: operation + randomUUID(), contextId, executionId: randomUUID(),
+      caller: { principal: { id: principalId }, attestations: [] },
+      executionScope: { policy: 'direct-principal-v1', agentId: agent, principalId, id: scopeDigest(agent, principalId) },
+      message: { messageId: randomUUID(), role: 'user', parts: [{ kind: 'text', text: 'test' }] } },
+    frame => frames.push(frame), new AbortController().signal);
+    return frames;
+  };
+  await backend.initialize();
+  const alice = scopeDigest(agent, 'alice'), bob = scopeDigest(agent, 'bob');
+  try {
+    for (const context of ['one', 'two']) assert.equal((await request('alice', context, 'write')).at(-1)?.type, 'task.complete');
+    assert.equal((await request('bob', 'one', 'write')).at(-1)?.type, 'task.complete');
+    const saved = pool.store.archive(alice)!;
+    assert.deepEqual(await pool.store.scopes(), [bob]);
+    assert.equal(saved.contexts.length, 2);
+    await backend.close();
+    pool = new DockerCallerRuntimePool('claude', options, agent, (args, runOptions) => {
+      if (args[0] === 'volume' && args[1] === 'create' && args.at(-1) === pool.name(alice) + '-storage')
+        return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'injected restore interruption' });
+      return runDockerCommand(args, runOptions);
+    });
+    backend = makeBackend();
+    await backend.initialize();
+    // A zero-length substitution must fail before evicting the healthy B.
+    const path = join(stateDirectory, 'archives', saved.generation + '.img');
+    const bytes = await readFile(path);
+    await writeFile(path, '');
+    assert.equal((await request('alice', 'one', 'read')).at(-1)?.type, 'task.fail');
+    assert.deepEqual(await pool.store.scopes(), [bob]);
+    await writeFile(path, bytes);
+    assert.equal((await request('alice', 'one', 'read')).at(-1)?.type, 'task.fail');
+    assert.deepEqual(await pool.store.scopes(), [alice]);
+    assert.equal(pool.store.archive(alice)?.generation, saved.generation);
+    await backend.close();
+    pool = new DockerCallerRuntimePool('claude', options, agent);
+    backend = makeBackend();
+    await backend.initialize();
+    const returns = await Promise.all(['one', 'two'].map(context => request('alice', context, 'read')));
+    for (const frames of returns) assert.equal(frames.at(-1)?.type, 'task.complete', JSON.stringify(frames));
+    assert.match(JSON.stringify(returns), /"archiveRestored":true,"workspaceRestored":true,"conversationReset":true/);
+    assert.equal(pool.store.archive(alice), undefined);
+    await backend.removeIdle(bob);
+    assert.equal(pool.store.archive(bob), undefined);
+  } finally {
+    await backend.close();
+    const cleanup = new DockerCallerRuntimePool('claude', options, agent);
+    for (const id of await cleanup.initialize(false)) await cleanup.remove(id, true);
+    await cleanup.close();
+  }
+}

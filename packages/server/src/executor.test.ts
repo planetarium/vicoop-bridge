@@ -1941,7 +1941,10 @@ test('Orca Bot assignments attest only a sole matching direct grant', async () =
   }
 });
 
-test('blocking send retains the workspace reset and confirms output only after a successful store write', async () => {
+for (const runtime of [
+  { workspaceReset: true, workspaceRestored: false, conversationReset: true },
+  { archiveRestored: true, workspaceRestored: true, conversationReset: true },
+]) test(`blocking send retains workspace notice ${Object.keys(runtime)[0]} and confirms successful storage`, async () => {
   for (const fails of [false, true]) {
     const { ws, sent } = makeWsCapture();
     const registry = new Registry();
@@ -1964,7 +1967,6 @@ test('blocking send retains the workspace reset and confirms output only after a
     const binding = registry.getBinding(task.id)!;
     const id = randomUUID();
     binding.nextClientSeq = 3;
-    const runtime = { workspaceReset: true, workspaceRestored: false, conversationReset: true };
     binding.sink.pushStatus({ taskId: task.id, contextId: 'context', status: { state: TaskState.WORKING },
       final: false, metadata: { 'vicoop.runtime': runtime } }, { id, seq: 0 });
     binding.sink.pushStatus({ taskId: task.id, contextId: 'context', status: { state: TaskState.COMPLETED }, final: true });
