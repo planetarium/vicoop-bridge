@@ -35,6 +35,7 @@ export class CallerArchives {
   // Run under the owner lock and serialized maintenance, after reconciling
   // helpers on restart. Never collect unknown files based on their name.
   async collect() {
+    for (const id of this.store.dormantPurges()) await this.finishPurge(id);
     for (const a of this.store.archives()) this.store.expireArchive(a.id, Date.now());
     const keep = new Set(this.store.archives().map(a => a.generation));
     for (const generation of this.store.archiveFiles()) {
@@ -51,6 +52,11 @@ export class CallerArchives {
     // Retired and partially staged generations still belong to this caller.
     // A crash after completeRestore can leave them until the next collection.
     for (const generation of this.store.archiveFiles(id)) await this.unlink(generation);
+  }
+  async finishPurge(id: string) {
+    await this.purgeFiles(id);
+    console.warn('Caller scope removal:', JSON.stringify({ scope: id, reason: 'operator', resources: 'absent', archived: true }));
+    this.store.finishDormantPurge(id);
   }
   async verify(a: CallerArchive, signal?: AbortSignal) {
     const fd = await open(this.file(a.generation), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);

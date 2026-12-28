@@ -288,6 +288,27 @@ async function exerciseArchive(runtime: CallerRuntimeOptions, stateDirectory: st
     await assert.rejects(stat(partial), { code: 'ENOENT' });
     await backend.removeIdle(bob);
     assert.equal(pool.store.archive(bob), undefined);
+    let oldReceipt: string | undefined;
+    for (const [operation, reset] of [['write', true], ['read', false]] as const) {
+      const frames = await request('bob', 'one', operation);
+      assert.equal(frames.at(-1)?.type, 'task.complete');
+      const notice = frames.find(f => f.type === 'task.status' && f.callerOutputId);
+      assert.ok(notice?.type === 'task.status' && notice.callerOutputId);
+      oldReceipt = notice.callerOutputId;
+      assert.deepEqual(notice.metadata?.['vicoop.runtime'], { workspaceReset: true, workspaceRestored: false, conversationReset: reset });
+    }
+    assert.equal((await request('carol', 'one', 'write')).at(-1)?.type, 'task.complete');
+    const returned = await request('bob', 'one', 'read');
+    assert.equal(returned.at(-1)?.type, 'task.complete');
+    const combined = returned.find(f => f.type === 'task.status' && f.callerOutputId);
+    assert.ok(combined?.type === 'task.status' && combined.callerOutputId);
+    assert.deepEqual(combined.metadata?.['vicoop.runtime'],
+      { archiveRestored: true, workspaceRestored: true, conversationReset: true, workspaceReset: true });
+    pool.store.confirmStoredOutput(bob, 'previous', oldReceipt!);
+    assert.equal(pool.store.workspaceReset(bob), true);
+    pool.store.confirmStoredOutput(bob, 'return', combined.callerOutputId);
+    assert.equal(pool.store.workspaceReset(bob), false);
+    assert.equal(pool.store.restoreReceipt(bob), undefined);
   } finally {
     await backend.close();
     const cleanup = new DockerCallerRuntimePool('claude', options, agent);

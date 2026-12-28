@@ -347,6 +347,7 @@ export class CallerRuntimeStore {
       CREATE TABLE IF NOT EXISTS workspace_resets (id TEXT PRIMARY KEY, receipt TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS scope_archives (id TEXT PRIMARY KEY, record TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS archive_files (generation TEXT PRIMARY KEY, scope TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS dormant_purges (id TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS workspace_restores (id TEXT PRIMARY KEY, receipt TEXT NOT NULL, contexts TEXT NOT NULL DEFAULT '[]');
       CREATE TABLE IF NOT EXISTS file_deliveries (id TEXT NOT NULL, execution TEXT NOT NULL, receipt TEXT PRIMARY KEY);
     `);
@@ -428,13 +429,21 @@ export class CallerRuntimeStore {
   discardArchive(id: string) {
     this.db().prepare('DELETE FROM scope_archives WHERE id=?').run(id);
   }
-  hasArchiveData(id: string) { return !!this.archive(id) || this.archiveFiles(id).length > 0; }
+  dormantPurges(): string[] {
+    return this.db().prepare('SELECT id FROM dormant_purges').all().map(row =>
+      z.object({ id: z.string().regex(/^[a-f0-9]{64}$/) }).parse(row).id);
+  }
+  purgePending(id: string) { return !!this.db().prepare('SELECT id FROM dormant_purges WHERE id=?').get(id); }
+  finishDormantPurge(id: string) { this.db().prepare('DELETE FROM dormant_purges WHERE id=?').run(id); }
+  hasArchiveData(id: string) { return !!this.archive(id) || this.archiveFiles(id).length > 0 || this.purgePending(id); }
   retireDormantArchive(id: string) {
     const db = this.db();
     if (db.prepare('SELECT id FROM scopes WHERE id=?').get(id) || !this.hasArchiveData(id))
       throw new Error('no dormant archive to remove');
     db.exec('BEGIN IMMEDIATE');
     try {
+      db.prepare('INSERT OR IGNORE INTO dormant_purges VALUES (?)').run(id);
+      db.prepare('INSERT OR REPLACE INTO workspace_resets VALUES (?,?)').run(id, randomUUID());
       this.discardArchive(id);
       db.prepare('DELETE FROM preparations WHERE id=?').run(id);
       db.exec('COMMIT');
@@ -443,7 +452,14 @@ export class CallerRuntimeStore {
   expireArchive(id: string, now: number) {
     const a = this.archive(id);
     if (a && a.expires <= now && !this.db().prepare('SELECT id FROM scopes WHERE id=?').get(id)) {
-      this.discardArchive(id);
+      // Admission can already be inside reserve's transaction.
+      const db = this.db();
+      db.exec('SAVEPOINT expire_archive');
+      try {
+        db.prepare('INSERT OR REPLACE INTO workspace_resets VALUES (?,?)').run(id, randomUUID());
+        this.discardArchive(id);
+        db.exec('RELEASE expire_archive');
+      } catch (error) { db.exec('ROLLBACK TO expire_archive; RELEASE expire_archive'); throw error; }
     }
   }
   completeRestore(archive: CallerArchive) {
@@ -456,9 +472,12 @@ export class CallerRuntimeStore {
       db.prepare('INSERT INTO completed_allocations VALUES (?)').run(archive.id);
       if (archive.preparation)
         db.prepare('INSERT OR IGNORE INTO preparations VALUES (?,?,1)').run(archive.id, archive.preparation);
-      db.prepare('DELETE FROM workspace_resets WHERE id=?').run(archive.id);
+      // A previous permanent deletion can still need delivery. One fresh
+      // receipt acknowledges the combined notice; an old ACK cannot erase it.
+      const receipt = randomUUID();
+      db.prepare('UPDATE workspace_resets SET receipt=? WHERE id=?').run(receipt, archive.id);
       db.prepare('INSERT OR REPLACE INTO workspace_restores (id,receipt,contexts) VALUES (?,?,?)')
-        .run(archive.id, randomUUID(), JSON.stringify(archive.contexts));
+        .run(archive.id, receipt, JSON.stringify(archive.contexts));
       this.discardArchive(archive.id);
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
@@ -469,9 +488,14 @@ export class CallerRuntimeStore {
     return receipt;
   }
   confirmStoredOutput(id: string, execution: string, receipt: string): void {
-    this.db().prepare('DELETE FROM workspace_restores WHERE id = ? AND receipt = ?').run(id, receipt);
-    this.db().prepare('DELETE FROM file_deliveries WHERE id = ? AND execution = ? AND receipt = ?').run(id, execution, receipt);
-    this.db().prepare('DELETE FROM workspace_resets WHERE id = ? AND receipt = ?').run(id, receipt);
+    const db = this.db();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('DELETE FROM workspace_restores WHERE id = ? AND receipt = ?').run(id, receipt);
+      db.prepare('DELETE FROM file_deliveries WHERE id = ? AND execution = ? AND receipt = ?').run(id, execution, receipt);
+      db.prepare('DELETE FROM workspace_resets WHERE id = ? AND receipt = ?').run(id, receipt);
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
   removal(id: string): RemovalReason | undefined {
     const row = this.db().prepare('SELECT reason FROM scope_removals WHERE id = ?').get(id);
@@ -533,6 +557,7 @@ export class CallerRuntimeStore {
     if (!this.locked)
       throw new Error('caller state requires exclusive ownership');
     if (!/^[a-f0-9]{64}$/.test(id)) throw new Error('invalid scope ID');
+    if (this.purgePending(id)) throw new Error('caller archive purge must finish first');
     if (
       principalId !== undefined &&
       (!principalId || scopeDigest(this.agentId, principalId) !== id)
@@ -694,7 +719,8 @@ export class CallerRuntimeStore {
     const db = this.db();
     db.exec('BEGIN IMMEDIATE');
     try {
-      db.prepare('INSERT OR REPLACE INTO workspace_resets SELECT id, ? FROM scope_removals WHERE id = ?').run(randomUUID(), id);
+      db.prepare(`INSERT OR REPLACE INTO workspace_resets SELECT id, ? FROM scope_removals
+        WHERE id = ? AND id NOT IN (SELECT id FROM scope_archives)`).run(randomUUID(), id);
       db.prepare('DELETE FROM workspace_restores WHERE id=?').run(id);
       db.prepare('DELETE FROM scope_removals WHERE id = ?').run(id);
       db.prepare('DELETE FROM scope_activity WHERE id = ?').run(id);

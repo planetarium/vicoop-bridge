@@ -430,6 +430,9 @@ caller at capacity to evict a caller last used at least three days ago.
   successful workspace acquisition reports `workspaceReset: true`,
   `workspaceRestored: false` and `conversationReset: true` in `vicoop.runtime`.
   The notice stays pending until the bridge confirms storage of that notice.
+  A repeated notice identifies the earlier deletion. Its `conversationReset`
+  field describes the current turn. If a later archive restore occurs first,
+  the notice reports both lifecycle events with one new receipt.
 - Starting this daemon upgrades the state manifest to version 9 so older
   binaries cannot ignore activity, delivery holds or unfinished removals.
   Preserve an offline backup before upgrading if a binary rollback is needed.
@@ -509,6 +512,8 @@ SCOPE` permanently purges that caller, including a dormant archive. Online
 removal still requires an idle scope. To stop making new backups while old
 archives remain, disable automatic eviction and idle expiration and keep
 `archive.enabled` set until those archives are restored, purged or expired.
+Startup finishes an interrupted dormant purge and logs its operator removal
+before releasing the journal entry. A crash at that boundary can repeat the log.
 
 For recovery, stop the daemon and preserve the **entire** state directory
 (SQLite catalog, manifest and generation files) together with the original

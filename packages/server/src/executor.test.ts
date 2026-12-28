@@ -1945,6 +1945,8 @@ for (const runtime of [
   { workspaceReset: true, workspaceRestored: false, conversationReset: true },
   { archiveRestored: true, workspaceRestored: true, conversationReset: true },
   { archiveRestored: true, workspaceRestored: false, conversationReset: false },
+  { workspaceReset: true, workspaceRestored: false, conversationReset: false },
+  { workspaceReset: true, archiveRestored: true, workspaceRestored: true, conversationReset: true },
 ]) test(`blocking send retains workspace notice ${Object.keys(runtime)[0]} and confirms successful storage`, async () => {
   for (const fails of [false, true]) {
     const { ws, sent } = makeWsCapture();

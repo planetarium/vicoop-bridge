@@ -92,4 +92,20 @@ test('verified archive is the only generation eligible for restore, expiry or co
   await archives.collect();
   assert.equal(store.workspaceReset(id), true);
   assert.deepEqual(await readdir(join(dir, 'archives')), []);
+  await store.reserve(id, 'claude', 'alice');
+  await store.markAllocationComplete(id);
+  await save('capacity');
+  await store.forget(id);
+  store.retireDormantArchive(id);
+  await store.unlock();
+  await store.lock();
+  await assert.rejects(store.reserve(id, 'claude', 'alice'), /purge/);
+  const audit: unknown[][] = [], warn = console.warn;
+  try {
+    console.warn = (...args) => { audit.push(args); };
+    await archives.collect();
+  } finally { console.warn = warn; }
+  assert.deepEqual(audit, [['Caller scope removal:', JSON.stringify({ scope: id, reason: 'operator', resources: 'absent', archived: true })]]);
+  assert.equal(store.purgePending(id), false);
+  assert.deepEqual(await readdir(join(dir, 'archives')), []);
 });

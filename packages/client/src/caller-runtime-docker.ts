@@ -136,7 +136,7 @@ export class DockerCallerRuntimePool {
       }
       let ids = await this.store.scopes();
       for (const id of ids) await this.storage.reconcile(id);
-      if (this.options.retention?.archive?.enabled || this.store.archiveFiles().length || this.store.archives().length) {
+      if (this.options.retention?.archive?.enabled || this.store.archiveFiles().length || this.store.archives().length || this.store.dormantPurges().length) {
         if (reconcile && this.store.archives().length && !this.options.retention?.archive?.enabled)
           throw new Error('existing caller archives require their original archive configuration');
         await this.archives.initialize();
@@ -587,6 +587,7 @@ export class DockerCallerRuntimePool {
     return this.acquireContainer(id, signal, principalId, onReserved, onMutation, false, context);
   }
   async preflightArchive(id: string, principalId?: string, signal?: AbortSignal, context?: string) {
+    if (this.store.purgePending(id)) throw new CallerArchiveUnavailableError();
     this.store.expireArchive(id, Date.now());
     const a = this.store.archive(id);
     if (!a) return;
@@ -966,8 +967,7 @@ export class DockerCallerRuntimePool {
     // Retire restore authority and preparation together. A crash during
     // physical purge leaves only journaled files for startup collection.
     this.store.retireDormantArchive(id);
-    await this.archives.purgeFiles(id);
-    console.warn('Caller scope removal:', JSON.stringify({ scope: id, reason: 'operator', resources: 'absent', archived: true }));
+    await this.archives.finishPurge(id);
   }
   async remove(id: string, deleteData: boolean, reason: RemovalReason = 'operator'): Promise<void> {
     if (!this.locked) throw new Error('caller pool is not initialized');

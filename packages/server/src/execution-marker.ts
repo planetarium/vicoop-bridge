@@ -35,9 +35,10 @@ export function withExecutionMarker(
 // Accept only the runtime fields understood by blocking and polling clients.
 export function workspaceNotice(metadata: Record<string, unknown> | undefined) {
   const runtime = metadata?.['vicoop.runtime'] as Record<string, unknown> | undefined;
-  if (runtime?.workspaceReset === true) return { workspaceReset: true, workspaceRestored: false, conversationReset: true };
   if (runtime?.archiveRestored === true)
-    return { archiveRestored: true, workspaceRestored: runtime.workspaceRestored === true, conversationReset: runtime.conversationReset !== false };
+    return { archiveRestored: true, workspaceRestored: runtime.workspaceRestored === true, conversationReset: runtime.conversationReset !== false,
+      ...(runtime.workspaceReset === true ? { workspaceReset: true } : {}) };
+  if (runtime?.workspaceReset === true) return { workspaceReset: true, workspaceRestored: false, conversationReset: runtime.conversationReset !== false };
 }
 // Notices describe a specific execution. Clear the previous turn's notice in
 // the same write that publishes the new dispatch to polling clients.

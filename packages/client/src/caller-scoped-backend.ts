@@ -942,21 +942,24 @@ export class CallerScopedBackend implements Backend {
   confirmStoredOutput(id: string, execution: string, receipt: string) { this.pool.store.confirmStoredOutput(id, execution, receipt); }
   private notifyWorkspace(id: string, task: TaskAssignFrame, emit: Emit, conversationReset: boolean, context?: string) {
     const notice = this.pool.store.restoreReceipt(id, context);
+    const workspaceReset = this.pool.store.workspaceReset(id);
     if (notice) {
       emit({ type: 'task.status', taskId: task.taskId, callerOutputId: notice.receipt,
         status: { state: 'working', timestamp: new Date().toISOString(), message: {
           role: 'agent', messageId: `${task.executionId}-archive-restored`,
-          parts: [{ kind: 'text', text: 'Your saved caller files were restored. Conversation history from before the restore is unavailable.' }],
-        } }, metadata: { 'vicoop.runtime': { archiveRestored: true, workspaceRestored: notice.workspaceRestored, conversationReset } } });
+          parts: [{ kind: 'text', text: (workspaceReset ? 'An earlier workspace was permanently removed. ' : '') +
+            'Your saved caller files were restored. Conversation history from before the restore is unavailable.' }],
+        } }, metadata: { 'vicoop.runtime': { archiveRestored: true, workspaceRestored: notice.workspaceRestored,
+          conversationReset, ...(workspaceReset ? { workspaceReset: true } : {}) } } });
       return true;
     }
-    if (!this.pool.store.workspaceReset(id)) return false;
+    if (!workspaceReset) return false;
     emit({ type: 'task.status', taskId: task.taskId, callerOutputId: this.pool.store.resetReceipt(id),
       status: { state: 'working', timestamp: new Date().toISOString(), message: {
         role: 'agent', messageId: `${task.executionId}-workspace-reset`,
-        parts: [{ kind: 'text', text: 'Your previous workspace was removed. This request starts with a new workspace.' }],
+        parts: [{ kind: 'text', text: 'Your previous workspace was permanently removed. Files and conversation history from that workspace are unavailable.' }],
       } },
-      metadata: { 'vicoop.runtime': { workspaceReset: true, workspaceRestored: false, conversationReset: true } } });
+      metadata: { 'vicoop.runtime': { workspaceReset: true, workspaceRestored: false, conversationReset } } });
     return true;
   }
   stop() {
