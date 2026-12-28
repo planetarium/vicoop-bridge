@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, writeFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createCallerRuntime } from './caller-runtime.js';
 import { runCallerContainerInit } from './caller-container-init.js';
 import { DockerCallerRuntimePool } from './caller-runtime-docker.js';
 import { CallerScopedBackend } from './caller-scoped-backend.js';
@@ -30,13 +31,15 @@ for (const principal of [
     return result.stdout.trim();
   };
   // This deliberately includes only the initialization/runtime contract.
+  await writeFile(join(dir, 'backend.cjs'), await readFile(new URL('../scripts/fixtures/caller-backends/backend.cjs', import.meta.url)));
   await writeFile(join(dir, 'Dockerfile'), `FROM node:22-bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends tini iptables util-linux iproute2 procps && rm -rf /var/lib/apt/lists/* \\
  && mkdir -p /workspace /data/sessions/claude/config /data/sessions/codex/config \\
  && chown -R node:node /workspace /data/sessions \\
- && printf '#!/bin/sh\\necho "2.1.267 (Claude Code)"\\n' > /usr/local/bin/claude \\
- && printf '#!/bin/sh\\necho "codex-cli 0.153.4"\\n' > /usr/local/bin/codex \\
+ && printf '#!/bin/sh\\nexec node /usr/local/lib/backend.cjs claude "$@"\\n' > /usr/local/bin/claude \\
+ && printf '#!/bin/sh\\nexec node /usr/local/lib/backend.cjs codex "$@"\\n' > /usr/local/bin/codex \\
  && chmod +x /usr/local/bin/claude /usr/local/bin/codex
+COPY backend.cjs /usr/local/lib/backend.cjs
 USER node
 `);
   const paths = [join(dir, 'claude.json'), join(dir, 'codex.json')];
@@ -136,7 +139,19 @@ USER node
     assert.equal(pool.store.workspaceReset(id), true);
     await pool.close(); pool = undefined;
     // Probe space is returned; a subsequent initializer can still allocate it.
-    if (principal === 'alice') await exerciseArchive(runtime, join(dir, 'archive-state'), command);
+    if (principal === 'alice') {
+      await exerciseArchive(runtime, join(dir, 'archive-state'), command);
+      const saved = [process.env.ANTHROPIC_API_KEY, process.env.OPENAI_API_KEY];
+      process.env.ANTHROPIC_API_KEY = process.env.OPENAI_API_KEY = 'fixture-no-provider-call';
+      try {
+        for (const kind of ['claude', 'codex'] as const)
+          await exerciseConversation(kind, runtime, join(dir, kind + '-conversation'), false);
+      } finally {
+        for (const [i, key] of ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY'].entries()) {
+          if (saved[i] === undefined) delete process.env[key]; else process.env[key] = saved[i];
+        }
+      }
+    }
     await runCallerContainerInit({ ...options, kind: 'codex', configPath: paths[1] });
     // Rejected new policy must not publish an unusable immutable pool.
     const legacyPath = join(dir, 'legacy-pool.json');
@@ -315,4 +330,103 @@ async function exerciseArchive(runtime: CallerRuntimeOptions, stateDirectory: st
     for (const id of await cleanup.initialize(false)) await cleanup.remove(id, true);
     await cleanup.close();
   }
+}
+
+
+// Exercise the production request, worker, CLI/broker, SQLite and ext4 paths.
+// CI uses protocol fixtures. Opt-in runs use the installed CLIs and real models.
+async function exerciseConversation(kind: 'claude' | 'codex', runtime: CallerRuntimeOptions, stateDirectory: string, live: boolean) {
+  const agentId = 'archive-conversation-' + randomUUID();
+  const config = CallerRuntimeConfig.parse({ ...runtime, stateDirectory, maxScopes: 1,
+    ...(kind === 'codex' ? { concurrency: { perCaller: 2 } } : {}),
+    retention: { evictWhenFull: true, minIdleMs: 0, ...(!live && kind === 'claude' ? { expireAfterMs: 4_000 } : {}),
+      archive: { enabled: true, maxStorageMiB: 256 } } });
+  const start = () => createCallerRuntime({ kind, agentId, config,
+    claude: { model: 'haiku', settings: { sandbox: { failIfUnavailable: false } } } });
+  let backend = await start();
+  const request = async (principalId: string, contextId: string, text: string) => {
+    const id = scopeDigest(agentId, principalId);
+    const frames: UpFrame[] = [];
+    const executionId = randomUUID();
+    await backend.handle({ type: 'task.assign', taskId: randomUUID(), contextId, executionId,
+      executionScope: { policy: 'direct-principal-v1', principalId, id, agentId },
+      caller: { principal: { id: principalId }, attestations: [] }, message: {
+        role: 'user', messageId: randomUUID(), parts: [{ kind: 'text', text }] } },
+    f => frames.push(f), AbortSignal.timeout(120_000));
+    assert.equal(frames.at(-1)?.type, 'task.complete', JSON.stringify(frames.at(-1)));
+    const notice = frames.find(f => f.type === 'task.status' && f.callerOutputId);
+    const answer = frames.flatMap(f => f.type === 'task.artifact' && !f.artifact.name?.includes('reasoning')
+      ? f.artifact.parts.flatMap(p => p.kind === 'text' ? [p.text] : []) : []).join('');
+    return { answer, notice: notice?.type === 'task.status' ? notice : undefined, id, executionId };
+  };
+  const alice = 'CODE-' + randomUUID(), bob = 'CODE-' + randomUUID(), sibling = 'CODE-' + randomUUID();
+  const remember = (label: string) => 'Please memorize ' + label + ' in this conversation. Use no tools or files. Reply SAVED.';
+  const recall = 'Please recall the earlier code from this conversation. Use no tools or files. Reply with the code only, or EMPTY if unknown.';
+  try {
+    await request('alice', 'same', remember(alice));
+    if (!live) await request('alice', 'sibling', remember(sibling));
+    if (config.retention!.expireAfterMs) {
+      const id = scopeDigest(agentId, 'alice');
+      const deadline = Date.now() + 30_000;
+      while (!backend.pool.store.archive(id) && Date.now() < deadline)
+        await new Promise(resolve => setTimeout(resolve, 100));
+      assert.ok(backend.pool.store.archive(id), 'idle expiry archived the original caller before Bob arrived');
+      delete config.retention!.expireAfterMs;
+    }
+    await request('bob', 'same', remember(bob));
+    assert.ok(backend.pool.store.archive(scopeDigest(agentId, 'alice')));
+    await backend.close();
+    backend = await start();
+    const restored = await request('alice', 'same', recall);
+    assert.ok(restored.answer.includes(alice) && !restored.answer.includes(bob), 'restored follow-up must recall only Alice’s code');
+    assert.deepEqual(restored.notice?.metadata?.['vicoop.runtime'],
+      { archiveRestored: true, workspaceRestored: true, conversationReset: false });
+    backend.confirmStoredOutput(restored.id, restored.executionId, restored.notice!.callerOutputId!);
+    if (!live) {
+      const [other, next] = await Promise.all([request('alice', 'sibling', recall), request('alice', 'same', recall)]);
+      assert.equal(other.answer, sibling);
+      assert.ok(other.notice?.callerOutputId, 'a sibling has its own durable restore receipt');
+      assert.equal(next.notice, undefined);
+      assert.equal(next.answer, alice);
+      await request('alice', 'same', 'discard the fixture transcript');
+      const otherCaller = await request('bob', 'same', recall);
+      assert.equal(otherCaller.answer, bob);
+      const fresh = await request('alice', 'same', recall);
+      assert.equal(fresh.answer, 'EMPTY');
+      assert.deepEqual(fresh.notice?.metadata?.['vicoop.runtime'],
+        { archiveRestored: true, workspaceRestored: true, conversationReset: true });
+      backend.confirmStoredOutput(fresh.id, restored.executionId, restored.notice!.callerOutputId!);
+      assert.ok(backend.pool.store.restoreReceipt(fresh.id), 'stale receipt cannot consume the next generation');
+      await backend.removeIdle(fresh.id);
+      assert.equal((await request('alice', 'same', recall)).answer, 'EMPTY');
+    }
+  } finally {
+    for (const principal of ['alice', 'bob']) {
+      const id = scopeDigest(agentId, principal);
+      if ((await backend.pool.store.scopes()).includes(id) || backend.pool.store.hasArchiveData(id)) await backend.removeIdle(id);
+    }
+    await backend.close();
+  }
+}
+
+for (const kind of ['claude', 'codex'] as const) {
+  test('live model recalls its conversation after eviction and restart: ' + kind, {
+    skip: process.env.VICOOP_ARCHIVE_LIVE_KIND !== kind, timeout: 600_000,
+  }, async () => {
+    const image = process.env.VICOOP_ARCHIVE_LIVE_IMAGE;
+    assert.ok(image, 'Set VICOOP_ARCHIVE_LIVE_IMAGE to a caller image with the native CLIs');
+    const dir = await mkdtemp(join(tmpdir(), 'live-conversation-'));
+    const pool = 'vb-live-archive-' + randomUUID();
+    try {
+      const configPath = join(dir, 'config.json');
+      await writeFile(configPath, JSON.stringify({ agent_id: 'live-fixture-' + randomUUID(), server_token: 'fixture' }));
+      await runCallerContainerInit({ kind, image, configPath, storagePool: pool, storageMiB: 64,
+        storageCapacityMiB: 128, storageReserveMiB: 64, logger: createLogger('silent') });
+      const cfg = JSON.parse(await readFile(configPath, 'utf8'));
+      await exerciseConversation(kind, cfg.backends[kind].caller_runtime, join(dir, 'state'), true);
+    } finally {
+      await runDockerCommand(['volume', 'rm', pool]);
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 }

@@ -19,7 +19,21 @@ export interface DetectedCapabilities {
   openaiCompatModels?: OpenAICompatModelAdvertise[];
 }
 
+/** Daemon-private checkpoint for an authenticated caller. Never part of the wire task. */
+export interface ConversationBinding {
+  nativeId: string;
+  identity: string;
+}
+
+export interface CallerConversation {
+  restored?: ConversationBinding;
+  clear(): void;
+  save(binding: ConversationBinding): void;
+  selected(resumed: boolean): void;
+}
+
 export interface Backend {
+  readonly nativeConversation?: boolean;
   name: string;
   remoteApprovals?: boolean;
   holdFileDelivery?(scope: string, execution: string): string;
@@ -31,7 +45,7 @@ export interface Backend {
   // upstream (abort RPC, kill subprocess, cancel fetch, etc.) and to settle
   // `handle()` promptly instead of waiting for an upstream terminal event
   // that may never arrive.
-  handle(task: TaskAssign, emit: Emit, signal: AbortSignal): Promise<void>;
+  handle(task: TaskAssign, emit: Emit, signal: AbortSignal, conversation?: CallerConversation): Promise<void>;
   // Optional capability probe. Called once at startup, before the bridge-server
   // hello frame is sent, so the backend can override advertised card
   // capabilities based on the actual state of its upstream (e.g. gateway

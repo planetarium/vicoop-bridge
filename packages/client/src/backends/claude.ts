@@ -1919,6 +1919,7 @@ export function createClaudeBackend(
 
   return {
     name: 'claude',
+    nativeConversation: true,
     remoteApprovals: opts.remoteApprovals === true,
 
     getSendFileMcpServer: () => sendFileMcp,
@@ -2016,7 +2017,7 @@ export function createClaudeBackend(
       return inputs.length > 0 ? { openaiCompatModels: advertise(inputs) } : {};
     },
 
-    async handle(task, rawEmit, signal) {
+    async handle(task, rawEmit, signal, conversation) {
       // Idle-silence heartbeat needs to observe every outbound frame so
       // it doesn't fire while real traffic is flowing. Wrap rawEmit so
       // every emission refreshes `lastEmitAt`. The heartbeat tick also
@@ -2277,10 +2278,17 @@ export function createClaudeBackend(
       const tNow = now();
       if (sessionReuseEligible) evictExpired(tNow - sessionTtlMs);
       const callerKey = callerContextSessionKey(task.caller);
-      const stored = sessionReuseEligible ? sessions.get(task.contextId) : undefined;
+      const identity = createHash('sha256').update(callerKey).digest('hex');
+      const archived = sessionReuseEligible && conversation?.restored?.identity === identity ? conversation.restored : undefined;
+      const stored = archived ? { sessionId: archived.nativeId, callerKey } :
+        sessionReuseEligible ? sessions.get(task.contextId) : undefined;
       const existing = stored?.callerKey === callerKey ? stored : undefined;
       const sessionId = existing?.sessionId ?? randomUUID();
       const isResume = existing !== undefined;
+      if (!isResume) {
+        conversation?.clear();
+        conversation?.selected(false);
+      }
       let writeId = 0;
       if (sessionReuseEligible) {
         // Refresh lastUsedAt eagerly: a concurrent second task on the same
@@ -2668,7 +2676,7 @@ export function createClaudeBackend(
       // depending on opts; an entirely empty `mcpServers` map skips
       // both `--mcp-config` and the matching `--allowedTools` below.
       let sendFileToken = randomUUID();
-      const sendFileTokens = [sendFileToken];
+      const sendFileTokens = conversation ? [sendFileToken, sessionId] : [sendFileToken];
       const redactFileCapability = (value: string): string =>
         sendFileTokens.reduce((text, token) => text.replaceAll(token, '[REDACTED]'), value);
       const mcpServers: Record<string, { type: string; url: string; headers?: Record<string, string> }> = {};
@@ -3139,7 +3147,17 @@ export function createClaudeBackend(
       let approvalLifetime = new AbortController();
       child.on('close', () => approvalLifetime.abort());
       const controlRequests = new Map<string, AbortController>();
+      let eventCount = 0;
+      let missingResume = false;
+      let initSession: unknown;
       const handleEvent = (evt: StreamEvent): void => {
+        eventCount++;
+        if (archived && evt.type === 'result') {
+          const result = evt as StreamEvent & { num_turns?: number; errors?: unknown[]; session_id?: string };
+          missingResume = result.subtype === 'error_during_execution' && result.is_error === true &&
+            result.num_turns === 0 && result.session_id === archived.nativeId &&
+            result.errors?.length === 1 && result.errors[0] === 'No conversation found with session ID: ' + archived.nativeId;
+        }
         if (settled) return;
         if (evt.type === 'control_cancel_request' && typeof evt.request_id === 'string') {
           controlRequests.get(evt.request_id)?.abort();
@@ -3204,6 +3222,7 @@ export function createClaudeBackend(
             if (normalised.length > 0) initModel = normalised;
           }
           const evtSessionId = (evt as { session_id?: unknown }).session_id;
+          initSession = evtSessionId;
           // …and say it out loud (#457) — on a normal task this is the only
           // record of what served it. Fires per SPAWN, not per task: the
           // narrated-tool-call retry re-spawns and re-attaches these handlers,
@@ -3227,7 +3246,7 @@ export function createClaudeBackend(
               // Falls back on any unusable value — NOT `??`, which passes a
               // number or an empty string straight through to a field that then
               // renders nothing and loses an id the bridge knew all along.
-              sessionId:
+              sessionId: conversation ? undefined :
                 typeof evtSessionId === 'string' && evtSessionId.length > 0
                   ? evtSessionId
                   : sessionId,
@@ -3746,6 +3765,14 @@ export function createClaudeBackend(
         return;
       }
 
+      // The CLI emitted only its zero-turn startup rejection. No model/tool event
+      // occurred. All first-attempt resources have settled before the fresh run.
+      if (archived && !exit.error && !exit.signal && exit.code === 1 && eventCount === 1 && missingResume) {
+        conversation!.clear();
+        sessions.delete(task.contextId);
+        return this.handle(task, rawEmit, signal, { ...conversation!, restored: undefined });
+      }
+      if (isResume && initSession === sessionId) conversation?.selected(true);
       if (exit.error) {
         rollbackFreshSession();
         await closeCallerToolsMcp();
@@ -3831,10 +3858,11 @@ export function createClaudeBackend(
         // it to its initial `null` here; the `?? ''` idiom (same as
         // `completeText` on the success path below) reads the runtime value
         // without tripping control-flow narrowing.
-        const reasonText = (finalText ?? '').trim();
+        const detailText = (finalText ?? '').trim() || diagnostic;
+        const reasonText = archived ? detailText.replaceAll(archived.nativeId, '[session]') : detailText;
         const normalized = normalizeTaskFailError({
           code: 'claude_exit_nonzero',
-          message: reasonText || diagnostic,
+          message: redactFileCapability(reasonText),
         });
         // claude signals a context overflow via terminal_reason
         // "blocking_limit", sometimes with no result text at all. Override
@@ -3851,6 +3879,13 @@ export function createClaudeBackend(
         return;
       }
 
+      if (sessionReuseEligible && (initSession === undefined || initSession === sessionId))
+        conversation?.save({ nativeId: sessionId, identity });
+      else if (sessionReuseEligible && conversation) {
+        sessions.delete(task.contextId);
+        conversation.clear();
+      }
+      if (isResume && initSession !== sessionId) conversation?.selected(initSession === undefined);
       if (pendingInputRequest !== null) {
         emit({
           type: 'task.complete',

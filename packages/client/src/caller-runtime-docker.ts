@@ -231,6 +231,8 @@ export class DockerCallerRuntimePool {
         additionalContextNetworkBudget: this.options.concurrency?.global ?? 0,
         note: 'Subnet demand only, not available capacity. Include all other pools and retained networks on this Docker daemon; see docs/caller-runtime.md#docker-network-address-capacity.',
       }));
+      if (reconcile) await this.store.configureConversations(!!this.options.retention?.archive?.enabled,
+        this.options.concurrency ? 'context' : 'shared');
       return ids;
     } catch (error) {
       if (error instanceof CallerStorageHelperUnconfirmedError) throw error;
@@ -595,7 +597,9 @@ export class DockerCallerRuntimePool {
         a.pool !== this.options.fixedImageStorage?.poolVolume || a.bytes !== this.options.storageMiB * 1048576 ||
         (a.contexts.length && !this.options.concurrency) || a.contexts.length > this.options.maxContexts)
       throw new CallerArchiveUnavailableError();
-    if (context && a.contexts.length >= this.options.maxContexts && !a.contexts.includes(context))
+    const retained = this.options.concurrency ? a.contexts :
+      (a.conversations ?? []).filter(c => c.layout === 'shared').map(c => c.context);
+    if (context && retained.length >= this.options.maxContexts && !retained.includes(context))
       throw new CallerContextCapacityError();
     try { await this.archives.verify(a, signal); }
     catch (error) { signal?.throwIfAborted(); throw new CallerArchiveUnavailableError(error); }
@@ -687,7 +691,7 @@ export class DockerCallerRuntimePool {
       if (archive) {
         if (!(await this.volumeExists(id, 'storage', signal))) throw new CallerStorageMissingError();
         await this.validateVolumeConsumers(`${name}-storage`, undefined, signal);
-        this.store.completeRestore(archive);
+        this.store.completeRestore(archive, this.options.concurrency ? 'context' : 'shared');
         await this.archives.unlink(archive.generation);
       }
       if (!fresh && !recoverIncomplete && !(await this.store.allocationComplete(id)))
@@ -1015,7 +1019,10 @@ export class DockerCallerRuntimePool {
     for (const volume of volumes) await this.validateVolumeConsumers(volume, container?.Id);
     // A validated existing container proves this is deliberate recreation,
     // including records created before allocation markers were introduced.
-    if (container && !deleteData) await this.store.markAllocationComplete(id);
+    if (!deleteData) {
+      this.store.resetConversations(id);
+      if (container) await this.store.markAllocationComplete(id);
+    }
     if (deleteData) await this.store.beginRemoval(id, reason);
     if (container) await this.command(['rm', deleteData ? container.Id : name]);
     if (network) await this.command(['network', 'rm', `${name}-net`]);

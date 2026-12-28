@@ -54,6 +54,9 @@ test('verified archive is the only generation eligible for restore, expiry or co
     assert.equal(store.removable(id), true);
   }
   fail = undefined;
+  const binding = { nativeId: randomUUID(), identity: 'a'.repeat(64) };
+  await store.configureConversations(true, 'context');
+  store.setConversation(id, context, 'context', binding);
   await save('expired');
   const a = store.archive(id)!;
   assert.equal(store.removal(id), 'expired');
@@ -71,6 +74,9 @@ test('verified archive is the only generation eligible for restore, expiry or co
   assert.deepEqual(store.archive(id), a, 'a restore in progress pins its recovery copy');
   await archives.restore(a);
   store.completeRestore(a);
+  assert.deepEqual(store.restoredConversation(id, context, 'context'), binding);
+  assert.equal(store.restoredConversation(id, context, 'shared'), undefined);
+  assert.equal(store.restoredConversation(scopeDigest('agent', 'bob'), context, 'context'), undefined);
   assert.equal(store.archive(id), undefined);
   assert.equal(store.workspaceReset(id), false);
   assert.equal(await store.contextReady(id, context), true);
@@ -84,9 +90,13 @@ test('verified archive is the only generation eligible for restore, expiry or co
   assert.equal(store.restoreReceipt(id), undefined);
   await archives.collect();
   assert.deepEqual(await readdir(join(dir, 'archives')), []);
+  store.resetConversations(id);
+  assert.equal(store.restoredConversation(id, context, 'context'), undefined);
   await save('capacity');
   const next = store.archive(id)!;
   assert.notEqual(next.generation, a.generation);
+  assert.equal(next.conversations?.[0].binding, null);
+  assert.throws(() => store.completeRestore(a), /generation changed/);
   await store.forget(id);
   store.expireArchive(id, next.expires);
   await archives.collect();

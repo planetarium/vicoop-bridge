@@ -233,7 +233,7 @@ reset. Generation-scoped server cancellation may suppress terminal
 frames according to the existing replay protocol.
 
 Workspace and backend conversation **files** survive container stop/recreation
-and daemon restart. The scope-to-conversation binding is currently in memory:
+and daemon restart. Outside an automatic archive restore, the active binding is in memory:
 a daemon restart starts a fresh conversation and emits
 `metadata["vicoop.runtime"].conversationReset = true` with
 `workspaceRestored = true`. It does not claim to resume old conversations.
@@ -495,15 +495,28 @@ queue and Docker capacity limits still apply. The helper verifies and
 copies the image into a charged allocation. SQLite switches authority back
 to live storage before execution. An interrupted restore pins its archive
 past its original expiry while a reservation exists. Failed verification
-blocks execution. After successful restore `vicoop.runtime` reports
-`archiveRestored: true` and `conversationReset: true`. `workspaceRestored`
-indicates whether the requested workspace was restored (a new context gets
-its own fresh workspace). If the notice is repeated before acknowledgement,
-workspace provenance stays fixed and a reused conversation reports
-`conversationReset: false`. Claude's context-to-session IDs and Codex's
-context-to-thread IDs are in-memory worker mappings. Their on-disk session
-files survive, but both backends start a new conversation. Upgrade the
-bridge server for durable restore notices on blocking requests.
+blocks execution.
+
+With archiving enabled, the private daemon SQLite catalog records the last
+successful native session for each authenticated caller, backend and context.
+The daemon saves these bindings with the verified image generation. After an
+idle expiry or capacity eviction, the first returning request uses Claude
+`--resume` or Codex `thread/resume`, including after a daemon restart.
+The archive lifetime covers time spent dormant. Normal in-memory session
+expiration still applies between warm requests. Codex checks the composed
+instructions and tool configuration before resuming. The CLI transcript and
+catalog are both required. Back up the catalog with the images.
+
+The restore notice reports `archiveRestored: true`. `workspaceRestored`
+describes the requested workspace and `conversationReset` describes the
+current turn. A successful native resume reports `conversationReset: false`.
+Legacy archives, incompatible bindings and confirmed missing sessions keep
+the recovered files and start a new conversation with `conversationReset: true`.
+An inconclusive native handshake fails the request and reports
+`conversationPending: true`. The next request can retry. The daemon only
+retries the current prompt when the backend explicitly rejected the session
+before executing a turn. Each known context has its own restore receipt.
+The bridge persists the notice for blocking and streaming requests.
 
 `container list` includes archived scope IDs, byte counts and expiry.
 Dormant archives expire during daemon maintenance or admission. The next
@@ -522,7 +535,7 @@ backup at its recorded location with private permissions, restore compatible
 configuration, free disk space if necessary, then restart and retry. The
 daemon collects retired and interrupted staging files from its journal.
 Unknown files are never adopted and count against the archive budget.
-Staging the first archive upgrades the manifest to version 10. A binary
+Starting the daemon with archiving enabled upgrades the manifest to version 11. A binary
 rollback requires a compatible offline snapshot. Local archives share the
 host's failure domain and expire by design.
 
@@ -1195,8 +1208,8 @@ mappings remain retained until failure, daemon restart or backend session expiry
 In-memory conversation mappings are retained within `maxContexts`; successful
 follow-ups resume the same Claude session or Codex thread from persistent files.
 Daemon restart resets conversation mappings and reports `conversationReset`,
-while preserving workspace/session files. This mode does not claim cross-restart
-conversation restoration. The legacy caller container used for initial allocation
+while preserving workspace/session files. Automatic archive restoration can resume a conversation across daemon restarts
+using the checkpoint saved with its archive generation. The legacy caller container used for initial allocation
 and offline environment preparation remains retained and stopped.
 
 Cancellation, backend failure or uncertain execution cleanup closes only the

@@ -23,11 +23,17 @@ import {
 
 const RemovalReason = z.enum(['expired', 'capacity', 'operator']);
 export type RemovalReason = z.infer<typeof RemovalReason>;
+const contextKey = z.string().regex(/^[a-f0-9]{64}$/);
+const Binding = z.object({ nativeId: z.string().uuid(), identity: contextKey }).strict();
+const ArchiveConversation = z.object({
+  context: contextKey, layout: z.enum(['shared', 'context']), binding: Binding.nullable().catch(null),
+}).strict();
 const Archive = z.object({
   id: z.string().regex(/^[a-f0-9]{64}$/), principalId: z.string().min(1), kind: z.enum(['claude','codex']),
   namespace: z.string(), generation: z.string().uuid(), uuid: z.string().uuid(), pool: z.string(),
   bytes: z.number().int().positive().safe(), digest: z.string().regex(/^[a-f0-9]{64}$/),
   expires: z.number().int().positive().safe(), contexts: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(4096),
+  conversations: z.array(ArchiveConversation).max(4096).optional(),
   preparation: z.string().min(1).max(128).optional(),
 }).strict();
 export type CallerArchive = z.infer<typeof Archive>;
@@ -216,7 +222,7 @@ export class CallerRuntimeStore {
     const databasePath = join(this.directory, 'state.sqlite');
     const Manifest = z
       .object({
-        version: z.union([z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(6), z.literal(7), z.literal(8), z.literal(9), z.literal(10)]),
+        version: z.union([z.literal(2), z.literal(3), z.literal(4), z.literal(5), z.literal(6), z.literal(7), z.literal(8), z.literal(9), z.literal(10), z.literal(11)]),
         agentId: z.literal(this.agentId),
         host: z.literal(hostname()),
         migration: z.literal('json').optional(),
@@ -264,7 +270,7 @@ export class CallerRuntimeStore {
     if (!exists) await writeFile(databasePath, '', { mode: 0o600, flag: 'wx' });
     await chmod(databasePath, 0o600);
     const db = (this.database = await openCallerDatabase(databasePath));
-    db.exec('PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL;');
+    db.exec('PRAGMA busy_timeout = 5000; PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;');
     const version = z
       .object({ user_version: z.number() })
       .parse(db.prepare('PRAGMA user_version').get()).user_version;
@@ -349,6 +355,12 @@ export class CallerRuntimeStore {
       CREATE TABLE IF NOT EXISTS archive_files (generation TEXT PRIMARY KEY, scope TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS dormant_purges (id TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS workspace_restores (id TEXT PRIMARY KEY, receipt TEXT NOT NULL, contexts TEXT NOT NULL DEFAULT '[]');
+      CREATE TABLE IF NOT EXISTS caller_conversations (
+        scope TEXT NOT NULL, context TEXT NOT NULL, layout TEXT NOT NULL, binding TEXT, restored INTEGER NOT NULL,
+        PRIMARY KEY (scope, context));
+      CREATE TABLE IF NOT EXISTS conversation_notices (
+        scope TEXT NOT NULL, context TEXT NOT NULL, parent TEXT NOT NULL, receipt TEXT NOT NULL, workspace INTEGER NOT NULL,
+        PRIMARY KEY (scope, context));
       CREATE TABLE IF NOT EXISTS file_deliveries (id TEXT NOT NULL, execution TEXT NOT NULL, receipt TEXT PRIMARY KEY);
     `);
     if (!db.prepare('PRAGMA table_info(workspace_restores)').all().some(column => (column as { name: string }).name === 'contexts'))
@@ -400,6 +412,39 @@ export class CallerRuntimeStore {
     return this.db().prepare('SELECT id FROM scope_archives ORDER BY id').all()
       .map(row => this.archive(z.object({ id: z.string() }).parse(row).id)!);
   }
+  async configureConversations(enabled: boolean, layout: 'shared' | 'context') {
+    if (enabled) {
+      await this.advanceManifest(11);
+      this.db().prepare('DELETE FROM caller_conversations WHERE layout <> ?').run(layout);
+    } else {
+      this.db().exec('DELETE FROM caller_conversations');
+    }
+  }
+  private bindings(id: string) {
+    return this.db().prepare('SELECT context, layout, binding FROM caller_conversations WHERE scope=?').all(id)
+      .map(row => {
+        const value = z.object({ context: contextKey, layout: z.enum(['shared','context']), binding: z.string().nullable() }).parse(row);
+        return { ...value, binding: value.binding === null ? null : Binding.nullable().catch(null).parse(JSON.parse(value.binding)) };
+      });
+  }
+  restoredConversation(id: string, context: string, layout: string) {
+    const row = this.db().prepare('SELECT binding FROM caller_conversations WHERE scope=? AND context=? AND layout=? AND restored=1')
+      .get(id, context, layout) as { binding: string | null } | undefined;
+    if (row?.binding) return Binding.nullable().catch(null).parse(JSON.parse(row.binding)) ?? undefined;
+  }
+  setConversation(id: string, context: string, layout: string, binding?: z.infer<typeof Binding>) {
+    this.db().prepare('INSERT OR REPLACE INTO caller_conversations VALUES (?,?,?,?,0)')
+      .run(id, context, layout, binding ? JSON.stringify(Binding.parse(binding)) : null);
+  }
+  resetConversations(id: string) {
+    // Preserve known contexts for their next reset notice while invalidating
+    // both live checkpoints and restored bindings before explicit recreation.
+    this.db().prepare('UPDATE caller_conversations SET binding=NULL, restored=0 WHERE scope=?').run(id);
+  }
+  conversationContexts(id: string): string[] {
+    return this.db().prepare('SELECT context FROM caller_conversations WHERE scope=?').all(id)
+      .map(row => z.object({ context: contextKey }).parse(row).context);
+  }
   async trackArchiveFile(generation: string, scope: string) {
     await this.advanceManifest(10);
     this.db().prepare('INSERT INTO archive_files VALUES (?,?)').run(z.string().uuid().parse(generation), scope);
@@ -413,7 +458,7 @@ export class CallerRuntimeStore {
     this.db().prepare('DELETE FROM archive_files WHERE generation=?').run(generation);
   }
   async commitArchive(archive: CallerArchive, reason: Exclude<RemovalReason, 'operator'>, signal?: AbortSignal) {
-    await this.advanceManifest(10);
+    await this.advanceManifest(11);
     signal?.throwIfAborted();
     const db = this.db();
     const scope = this.validateRecord(db.prepare('SELECT * FROM scopes WHERE id=?').get(archive.id), archive.id);
@@ -421,7 +466,7 @@ export class CallerRuntimeStore {
         archive.principalId !== scope.principalId || archive.kind !== scope.kind) throw new Error('scope changed during backup');
     db.exec('BEGIN IMMEDIATE');
     try {
-      db.prepare('INSERT INTO scope_archives VALUES (?,?)').run(scope.id, JSON.stringify(Archive.parse(archive)));
+      db.prepare('INSERT INTO scope_archives VALUES (?,?)').run(scope.id, JSON.stringify(Archive.parse({ ...archive, conversations: this.bindings(scope.id) })));
       db.prepare('INSERT INTO scope_removals VALUES (?,?)').run(scope.id, reason);
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
@@ -462,7 +507,7 @@ export class CallerRuntimeStore {
       } catch (error) { db.exec('ROLLBACK TO expire_archive; RELEASE expire_archive'); throw error; }
     }
   }
-  completeRestore(archive: CallerArchive) {
+  completeRestore(archive: CallerArchive, layout: 'shared' | 'context' = archive.contexts.length ? 'context' : 'shared') {
     const db = this.db();
     if (this.archive(archive.id)?.generation !== archive.generation) throw new Error('restore generation changed');
     db.exec('BEGIN IMMEDIATE');
@@ -478,6 +523,16 @@ export class CallerRuntimeStore {
       db.prepare('UPDATE workspace_resets SET receipt=? WHERE id=?').run(receipt, archive.id);
       db.prepare('INSERT OR REPLACE INTO workspace_restores (id,receipt,contexts) VALUES (?,?,?)')
         .run(archive.id, receipt, JSON.stringify(archive.contexts));
+      const conversations = (archive.conversations ?? []).filter(c => c.layout === layout);
+      for (const {context, binding} of conversations) {
+        db.prepare('INSERT INTO caller_conversations VALUES (?,?,?,?,1)')
+          .run(archive.id, context, layout, binding ? JSON.stringify(binding) : null);
+      }
+      const workspaces = new Set(archive.contexts);
+      const contexts = new Set([...workspaces, ...conversations.map(c => c.context)]);
+      for (const context of contexts)
+        db.prepare('INSERT INTO conversation_notices VALUES (?,?,?,?,?)')
+          .run(archive.id, context, receipt, randomUUID(), Number(workspaces.has(context)));
       this.discardArchive(archive.id);
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
@@ -491,9 +546,11 @@ export class CallerRuntimeStore {
     const db = this.db();
     db.exec('BEGIN IMMEDIATE');
     try {
-      db.prepare('DELETE FROM workspace_restores WHERE id = ? AND receipt = ?').run(id, receipt);
+      const item = db.prepare('SELECT parent FROM conversation_notices WHERE scope=? AND receipt=?').get(id, receipt) as { parent: string } | undefined;
+      db.prepare('DELETE FROM conversation_notices WHERE scope=? AND receipt=?').run(id, receipt);
+      db.prepare('DELETE FROM workspace_restores WHERE id = ? AND receipt = ?').run(id, item?.parent ?? receipt);
       db.prepare('DELETE FROM file_deliveries WHERE id = ? AND execution = ? AND receipt = ?').run(id, execution, receipt);
-      db.prepare('DELETE FROM workspace_resets WHERE id = ? AND receipt = ?').run(id, receipt);
+      db.prepare('DELETE FROM workspace_resets WHERE id = ? AND receipt = ?').run(id, item?.parent ?? receipt);
       db.exec('COMMIT');
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
@@ -513,7 +570,14 @@ export class CallerRuntimeStore {
   workspaceReset(id: string): boolean {
     return !!this.db().prepare('SELECT id FROM workspace_resets WHERE id = ?').get(id);
   }
-  restoreReceipt(id: string, context?: string) {
+  restoreReceipt(id: string, context?: string, conversation?: string) {
+    if (conversation) {
+      const row = this.db().prepare('SELECT receipt,workspace FROM conversation_notices WHERE scope=? AND context=?').get(id, conversation);
+      if (row) {
+        const item = z.object({ receipt: z.string().uuid(), workspace: z.number() }).parse(row);
+        return { receipt: item.receipt, workspaceRestored: context === undefined || item.workspace === 1 };
+      }
+    }
     const row = this.db().prepare('SELECT receipt,contexts FROM workspace_restores WHERE id=?').get(id);
     if (!row) return;
     const value = z.object({ receipt: z.string().uuid(), contexts: z.string() }).parse(row);
@@ -722,6 +786,8 @@ export class CallerRuntimeStore {
       db.prepare(`INSERT OR REPLACE INTO workspace_resets SELECT id, ? FROM scope_removals
         WHERE id = ? AND id NOT IN (SELECT id FROM scope_archives)`).run(randomUUID(), id);
       db.prepare('DELETE FROM workspace_restores WHERE id=?').run(id);
+      db.prepare('DELETE FROM caller_conversations WHERE scope=?').run(id);
+      db.prepare('DELETE FROM conversation_notices WHERE scope=?').run(id);
       db.prepare('DELETE FROM scope_removals WHERE id = ?').run(id);
       db.prepare('DELETE FROM scope_activity WHERE id = ?').run(id);
       db.prepare('DELETE FROM file_deliveries WHERE id = ?').run(id);

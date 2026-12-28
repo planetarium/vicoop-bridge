@@ -36,7 +36,8 @@ export function withExecutionMarker(
 export function workspaceNotice(metadata: Record<string, unknown> | undefined) {
   const runtime = metadata?.['vicoop.runtime'] as Record<string, unknown> | undefined;
   if (runtime?.archiveRestored === true)
-    return { archiveRestored: true, workspaceRestored: runtime.workspaceRestored === true, conversationReset: runtime.conversationReset !== false,
+    return { archiveRestored: true, workspaceRestored: runtime.workspaceRestored === true,
+      ...(runtime.conversationPending === true ? { conversationPending: true } : { conversationReset: runtime.conversationReset !== false }),
       ...(runtime.workspaceReset === true ? { workspaceReset: true } : {}) };
   if (runtime?.workspaceReset === true) return { workspaceReset: true, workspaceRestored: false, conversationReset: runtime.conversationReset !== false };
 }

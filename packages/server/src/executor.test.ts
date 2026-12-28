@@ -1944,6 +1944,8 @@ test('Orca Bot assignments attest only a sole matching direct grant', async () =
 for (const runtime of [
   { workspaceReset: true, workspaceRestored: false, conversationReset: true },
   { archiveRestored: true, workspaceRestored: true, conversationReset: true },
+  { archiveRestored: true, workspaceRestored: true, conversationReset: false },
+  { archiveRestored: true, workspaceRestored: true, conversationPending: true },
   { archiveRestored: true, workspaceRestored: false, conversationReset: false },
   { workspaceReset: true, workspaceRestored: false, conversationReset: false },
   { workspaceReset: true, archiveRestored: true, workspaceRestored: true, conversationReset: true },

@@ -4568,3 +4568,34 @@ test('native host functions follow operation negotiation on reused caller contex
     assert.deepEqual(starts.map(f => f.params.dynamicTools.map(tool => tool.name)), [[], ['propose_operation'], []]);
   } finally { await backend.close(); }
 });
+
+test('an ambiguous archived Codex handshake preserves the binding without sending a turn', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const nativeId = randomUUID();
+  const seed = createCodexBackend({ spawn: makeFakeSpawn(() => happyPath({ threadId: nativeId })).spawn });
+  let binding: import('../backend.js').ConversationBinding | undefined;
+  await seed.handle(assign('first'), collect().emit, NEVER, {
+    clear() {}, selected() {}, save(value) { binding = value; },
+  });
+  await seed.close();
+  assert.ok(binding);
+  const fake = makeFakeSpawn(() => {
+    const happy = happyPath();
+    return { onLine(frame, child, index) {
+      const rpc = frame as { id: number; method: string };
+      if (rpc.method === 'thread/resume') child.emitStdout({ id: rpc.id, error: {code: -32603, message: 'I/O failure for ' + nativeId} });
+      else happy.onLine?.(frame, child, index);
+    } };
+  });
+  const backend = createCodexBackend({ spawn: fake.spawn });
+  const result = collect();
+  await backend.handle(assign('one action'), result.emit, NEVER, {
+    restored: binding, selected() { assert.fail(); }, clear() { assert.fail(); }, save() { assert.fail(); },
+  });
+  const frames = fake.lastChild().stdinFrames();
+  assert.ok(findRequest(frames, 'thread/resume'));
+  assert.ok(!findRequest(frames, 'turn/start') && !findRequest(frames, 'thread/start'));
+  assert.equal(result.frames.at(-1)?.type, 'task.fail');
+  assert.ok(!JSON.stringify(result.frames).includes(nativeId));
+  await backend.close();
+});
