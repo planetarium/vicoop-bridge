@@ -53,6 +53,7 @@ export interface TaskSink {
 }
 
 export interface TaskBinding {
+  requestOutputReceipt?: boolean;
   attachmentRegistration?: string;
   managedInputs?: Map<number, string>;
   confirmedAttachments?: Set<string>;

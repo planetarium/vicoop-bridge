@@ -1169,7 +1169,7 @@ test('online removal rejects busy, queued and undelivered scopes; acquire racing
   await Promise.all([active, queued]);
   f.store.holdFileDelivery(id, 'pending');
   await assert.rejects(admin(id), /refused/);
-  f.store.confirmFileDelivery(id, 'pending');
+  f.store.confirmStoredOutput(id, 'pending');
   let removed!: () => void, wait!: () => void;
   const removing = new Promise<void>(resolve => { removed = resolve; });
   const gate = new Promise<void>(resolve => { wait = resolve; });
@@ -1186,6 +1186,7 @@ test('online removal rejects busy, queued and undelivered scopes; acquire racing
   assert.match(JSON.stringify(frames), /"workspaceReset":true,"workspaceRestored":false/);
   assert.equal(frames.at(-1)?.type, 'task.complete');
   assert.equal(f.workers.length, 2);
+  f.store.confirmStoredOutput(id, task('alice').executionId!);
   assert.doesNotMatch(JSON.stringify(await f.run()), /workspaceReset/);
 });
 
@@ -1204,4 +1205,38 @@ test('expiration removes only idle complete scopes; persisted setup and context 
   await f.store.setPreparation(bob, 'v2', true);
   await f.store.reserveContext(bob, 'a'.repeat(64), 1);
   await assert.rejects(f.backend.removeIdle(bob), /busy or incomplete/);
+});
+
+test('eviction skips unavailable storage and refuses pending setup before selecting a victim', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_000_000 });
+  const f = await retentionFixture(t, { retention: { evictWhenFull: true, minIdleMs: 0 } });
+  await f.run(task('alice'));
+  t.mock.timers.tick(10);
+  await f.run(task('bob'));
+  const alice = scopeDigest('agent', 'alice'), bob = scopeDigest('agent', 'bob');
+  await f.store.setPrincipalPreparation('carol', 'private');
+  assert.match(JSON.stringify(await f.run(task('carol'))), /runtime_setup_pending/);
+  assert.deepEqual(f.stops, []);
+  f.pool.validateRetainedStorage = async id => { if (id === alice) throw new Error('foreign consumer'); };
+  assert.equal((await f.run(task('dave'))).at(-1)?.type, 'task.complete');
+  assert.deepEqual(f.stops, [bob]);
+  assert.equal(f.store.removal(alice), undefined);
+});
+
+test('cancellation during removal preflight releases the waiter and preserves the victim', async t => {
+  const f = await retentionFixture(t, { maxScopes: 1, retention: { evictWhenFull: true, minIdleMs: 0 } });
+  await f.run();
+  const controller = new AbortController();
+  let checking!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { checking = resolve; });
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  f.pool.validateRetainedStorage = async () => { checking(); await blocked; };
+  const waiter = f.run(task('bob'), controller.signal);
+  await entered;
+  controller.abort();
+  assert.match(JSON.stringify(await waiter), /runtime_canceled/);
+  release();
+  await flush();
+  assert.deepEqual(f.stops, []);
+  assert.ok(await f.store.findPrincipal('alice'));
 });

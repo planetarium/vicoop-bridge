@@ -43,7 +43,7 @@ async function waitFor(predicate: () => boolean, description: string) {
 // Only Docker's byte reader is replaced. Production delivery emits through the
 // real Client and socket, with replay negotiation and deliberately withheld ACKs.
 async function exerciseBatch(config: CallerFileDeliveryOptions, count: number, size: number,
-  scopes: number, oldBudget = false, replay = false) {
+  scopes: number, oldBudget = false, replay = false, disableReplayBuffer = false) {
   const server = createServer();
   const wss = new WebSocketServer({ server, path: '/connect' });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -85,12 +85,14 @@ async function exerciseBatch(config: CallerFileDeliveryOptions, count: number, s
         artifacts.push({ taskId: frame.taskId, seq: frame.seq, name: part.file.name });
       } else if (frame.type === 'task.complete') {
         assert.ok(frame.executionId && frame.seq !== undefined);
+        assert.equal(frame.requestOutputReceipt, true);
         terminals.push({ taskId: frame.taskId, executionId: frame.executionId, seq: frame.seq });
       } else if (frame.type === 'task.fail') failures.push(frame.error.code);
     });
   });
   const holds = new Map<string, number>();
   const client = new Client({ serverUrl: url, token: 'test', agentId: 'agent', backendKind: 'claude',
+    ...(disableReplayBuffer ? { maxPendingFrames: 0 } : {}),
     maxPendingBytes: oldBudget ? 18 * MiB : callerFilePendingBytes(config, scopes),
     heartbeatIntervalMs: 0, reconnectDelayMs: oldBudget ? 60_000 : 10, logLevel: 'silent',
     backend: { name: 'file-retention', requiresCallerScope: true,
@@ -98,12 +100,8 @@ async function exerciseBatch(config: CallerFileDeliveryOptions, count: number, s
         const key = scope + execution;
         holds.set(key, (holds.get(key) ?? 0) + 1);
       },
-      confirmFileDelivery(scope, execution) {
-        const key = scope + execution;
-        const count = holds.get(key);
-        assert.ok(count);
-        if (count === 1) holds.delete(key);
-        else holds.set(key, count - 1);
+      confirmStoredOutput(scope, execution) {
+        assert.ok(holds.delete(scope + execution));
       },
       handle: async (task, emit, signal) => {
       active++; maxActive = Math.max(active, maxActive);
@@ -147,7 +145,12 @@ async function exerciseBatch(config: CallerFileDeliveryOptions, count: number, s
     // released by sending a second full batch on the same caller scopes.
     for (const terminal of terminals.slice(-scopes)) socket.send(encodeFrame({ type: 'task.ack',
       taskId: terminal.taskId, executionId: terminal.executionId, acceptedSeq: terminal.seq }));
+    // A transport ACK covers only the queue; the output receipt follows storage.
+    await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual([...holds.values()], Array(scopes).fill(count));
+    for (const terminal of terminals.slice(-scopes)) socket.send(encodeFrame({ type: 'task.ack',
+      taskId: terminal.taskId, executionId: terminal.executionId, acceptedSeq: terminal.seq,
+      storedCallerScope: Number(terminal.taskId.split('-').at(-1)).toString(16).padStart(64, '0') }));
     await waitFor(() => holds.size === 0, 'file delivery remained blocked after cumulative acknowledgement');
     const previousTerminals = terminals.length, previousArtifacts = artifacts.length;
     entered = 0;
@@ -178,4 +181,8 @@ test('real Client + delayed ACK: sixteen files exhaust the configured aggregate 
 
 test('real Client + delayed ACK: simultaneous full caller batches survive reconnect replay and reuse', async () => {
   await exerciseBatch(CallerFileDeliveryConfig.parse(roots), 4, 6 * MiB, 2, false, true);
+});
+
+test('durable output confirmation is independent of the replay buffer', async () => {
+  await exerciseBatch(CallerFileDeliveryConfig.parse(roots), 1, 32, 1, false, false, true);
 });

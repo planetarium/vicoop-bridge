@@ -329,11 +329,11 @@ export class WSForwardingExecutor extends AgentExecutor {
   // back, so it asks the store not to read offloaded artifact bytes back
   // (PostgresTaskStore honours `readBack: false`; other stores ignore the
   // extra argument).
-  private async persistTask(taskId: string, update: TaskUpdate): Promise<void> {
+  private async persistTask(taskId: string, update: TaskUpdate, requireCommit = false): Promise<void> {
     const updateTask = this.taskStore.updateTask as (
-      this: TaskStore, taskId: string, update: TaskUpdate, options?: { readBack?: boolean },
+      this: TaskStore, taskId: string, update: TaskUpdate, options?: { readBack?: boolean; requireCommit?: boolean },
     ) => Promise<unknown>;
-    await updateTask.call(this.taskStore, taskId, update, { readBack: false });
+    await updateTask.call(this.taskStore, taskId, update, { readBack: false, ...(requireCommit ? { requireCommit: true } : {}) });
   }
 
   override async execute(task: Task, message: Message): Promise<Task> {
@@ -1073,6 +1073,27 @@ export class WSForwardingExecutor extends AgentExecutor {
       }
     };
 
+    let storedOutput = false;
+    let workspaceReset = false;
+    const confirmOutput = async () => {
+      if (!binding.requestOutputReceipt || !executionScope || !executionId || !binding.nextClientSeq ||
+          (task.status.state !== TaskState.COMPLETED && task.status.state !== TaskState.INPUT_REQUIRED)) return;
+      if (workspaceReset) task.metadata = { ...task.metadata, 'vicoop.runtime': {
+        workspaceReset: true, workspaceRestored: false, conversationReset: true,
+      } };
+      try {
+        await this.persistTask(taskId, { status: task.status, history: task.history,
+          ...(workspaceReset ? { metadata: task.metadata } : {}),
+          ...(accumulatedArtifacts.length ? { artifacts: task.artifacts } : {}) }, true);
+      } catch (error) {
+        logEvent('task_persist_error', { taskId, phase: 'caller_output_receipt', error: String(error) });
+        return;
+      }
+      storedOutput = true;
+      this.registry.sendToAgent(this.agentId, { type: 'task.ack', taskId, executionId,
+        acceptedSeq: binding.nextClientSeq - 1, storedCallerScope: executionScope.id });
+    };
+
     try {
       armWatchdog();
       for await (let event of queue.iterate(ac.signal)) {
@@ -1197,7 +1218,9 @@ export class WSForwardingExecutor extends AgentExecutor {
             continue;
           }
         }
-        // status event
+        // Only a consumed notice can be reflected in the blocking response.
+        if ((event.metadata?.['vicoop.runtime'] as { workspaceReset?: boolean })?.workspaceReset === true)
+          workspaceReset = true;
         if (event.final) sawFinalEvent = true;
         if (TERMINAL_STATES.has(event.status.state)) {
           // Settle before recording anything: a settlement failure replaces
@@ -1215,6 +1238,7 @@ export class WSForwardingExecutor extends AgentExecutor {
           if (accumulatedArtifacts.length > 0) {
             task.artifacts = taskArtifacts(priorArtifacts, accumulatedArtifacts);
           }
+          if (event.final) await confirmOutput();
           yield withOrigin(terminal);
           break;
         }
@@ -1233,6 +1257,7 @@ export class WSForwardingExecutor extends AgentExecutor {
           await checkpoint({ status: task.status, history }, event.final ||
             previousState !== event.status.state || event.status.state !== TaskState.WORKING);
         }
+        if (event.final) await confirmOutput();
         yield withOrigin(event);
       }
       // Stop the watchdog before the awaited persist below — the stream is done
@@ -1252,7 +1277,7 @@ export class WSForwardingExecutor extends AgentExecutor {
       }
 
       try {
-        await this.persistTask(taskId, {
+        if (!storedOutput) await this.persistTask(taskId, {
           status: task.status,
           history: task.history,
           ...(accumulatedArtifacts.length > 0 ? { artifacts: task.artifacts } : {}),

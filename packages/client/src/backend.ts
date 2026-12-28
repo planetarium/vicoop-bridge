@@ -23,7 +23,7 @@ export interface Backend {
   name: string;
   remoteApprovals?: boolean;
   holdFileDelivery?(scope: string, execution: string): void;
-  confirmFileDelivery?(scope: string, execution: string): void;
+  confirmStoredOutput?(scope: string, execution: string): void;
   readonly requiresCallerScope?: boolean;
   readonly managedFiles?: boolean;
   // `signal` is aborted when the task is canceled (A2A `tasks/cancel` or

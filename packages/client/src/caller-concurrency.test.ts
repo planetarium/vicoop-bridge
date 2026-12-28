@@ -193,3 +193,20 @@ test('context allocation logs safe network diagnostics and releases the slot for
   assert.equal(other.frames.at(-1)?.type, 'task.complete');
   await f.backend.close();
 });
+
+test('a saturated execution scheduler cannot evict an idle workspace for a rejected request', async () => {
+  const f = fixture('codex', { maxScopes: 2, queueLimit: 0, concurrency: { global: 1 },
+    retention: { evictWhenFull: true, minIdleMs: 0 } });
+  Object.assign(f.pool.store, { preparation: async () => undefined,
+    removable() { assert.fail('should reject at the scheduler before considering eviction'); } });
+  await f.run(task('one')).done;
+  const hold = f.hold('two');
+  const running = f.run(task('two', 'ctx', 'bob'));
+  await tick();
+  const rejected = f.run(task('three', 'ctx', 'carol'));
+  await rejected.done;
+  assert.match(JSON.stringify(rejected.frames), /runtime_capacity/);
+  hold.resolve();
+  await running.done;
+  await f.backend.close();
+});

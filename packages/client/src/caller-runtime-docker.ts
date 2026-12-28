@@ -146,7 +146,11 @@ export class DockerCallerRuntimePool {
           const reason = this.store.removal(id);
           if (reason) {
             await this.store.reserve(id, this.kind);
-            await this.remove(id, true, reason);
+            try { await this.remove(id, true, reason); }
+            catch (error) {
+              if (error instanceof CallerStorageHelperUnconfirmedError) throw error;
+              console.warn('Caller scope removal pending:', JSON.stringify({ scope: id, reason }));
+            }
           }
         }
         ids = await this.store.scopes();
@@ -183,6 +187,7 @@ export class DockerCallerRuntimePool {
       // Only a dead previous owner may be reconciled (store.lock enforces this).
       // Validate before stopping. Never delete or adopt mismatched resources.
       for (const id of ids) {
+        if (reconcile && this.store.removal(id)) continue;
         for (const context of await this.store.contexts(id)) await this.stopContext(id, context);
         await this.store.reserve(id, this.kind);
         if (await this.store.reservationPending(id) &&
@@ -455,10 +460,26 @@ export class DockerCallerRuntimePool {
       throw new Error('caller volume ownership or storage boundary mismatch');
     return true;
   }
-  async validateRetainedStorage(id: string): Promise<void> {
-    for (const suffix of this.storageSuffixes())
-      if (!(await this.volumeExists(id, suffix))) throw new CallerStorageMissingError();
-    if (this.options.fixedImageStorage) await this.storage.manage('check', id);
+  private async validateVolumeConsumers(volume: string, owner?: string, signal?: AbortSignal) {
+    const consumers = (await this.command(['ps', '--all', '--no-trunc',
+      '--filter', `volume=${volume}`, '--format', '{{.ID}}'], signal)).trim().split(/\s+/).filter(Boolean);
+    if (consumers.some(consumer => consumer !== owner))
+      throw new Error('caller volume is mounted by another container; detach it before removal');
+  }
+  async validateRetainedStorage(id: string, signal?: AbortSignal): Promise<void> {
+    const name = this.name(id);
+    const container = await this.inspect(name, signal);
+    if (container) await this.validate(container, id, signal);
+    await this.networkExists(id, container, signal);
+    for (const context of await this.store.contexts(id)) {
+      if (await this.inspect(this.name(id, context), signal) || await this.networkExists(id, undefined, signal, context))
+        throw new Error('context cleanup incomplete');
+    }
+    for (const suffix of this.storageSuffixes()) {
+      if (!(await this.volumeExists(id, suffix, signal))) throw new CallerStorageMissingError();
+      await this.validateVolumeConsumers(`${name}-${suffix}`, container?.Id, signal);
+    }
+    if (this.options.fixedImageStorage) await this.storage.manage('check', id, signal);
   }
   async describe(id: string) {
     if (!this.locked) throw new Error('caller pool is not initialized');
@@ -903,12 +924,7 @@ export class DockerCallerRuntimePool {
     const volumes: string[] = [];
     for (const suffix of this.storageSuffixes())
       if (await this.volumeExists(id, suffix)) volumes.push(`${name}-${suffix}`);
-    for (const volume of volumes) {
-      const consumers = (await this.command(['ps', '--all', '--no-trunc',
-        '--filter', `volume=${volume}`, '--format', '{{.ID}}'])).trim().split(/\s+/).filter(Boolean);
-      if (consumers.some(consumer => consumer !== container?.Id))
-        throw new Error('caller volume is mounted by another container; detach it before removal');
-    }
+    for (const volume of volumes) await this.validateVolumeConsumers(volume, container?.Id);
     // A validated existing container proves this is deliberate recreation,
     // including records created before allocation markers were introduced.
     if (container && !deleteData) await this.store.markAllocationComplete(id);

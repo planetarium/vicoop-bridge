@@ -145,7 +145,7 @@ function carriesFile(frame: UpFrame): boolean {
   return parts?.some(part => part.kind === 'file') ?? false;
 }
 interface ClientRun {
-  scope?: string;
+  requestOutputReceipt?: boolean;
   uploadHeartbeat?: () => void;
   controller: AbortController;
   suppressed: boolean;
@@ -153,7 +153,6 @@ interface ClientRun {
   nextSeq: number;
 }
 interface PendingFrame {
-  fileScope?: string;
   taskId: string;
   executionId: string;
   seq: number;
@@ -497,6 +496,7 @@ export class Client {
           break;
         case 'task.ack':
           this.acknowledgeFrames(frame.executionId, frame.acceptedSeq);
+          if (frame.storedCallerScope) this.opts.backend.confirmStoredOutput?.(frame.storedCallerScope, frame.executionId);
           break;
         case 'task.assign':
           if (this.opts.backend.requiresCallerScope && (!this.callerScopeReady ||
@@ -770,7 +770,12 @@ export class Client {
     }
 
     const seq = run.nextSeq++;
-    const reliableFrame = { ...frame, executionId: run.executionId, seq } as TaskUpFrame;
+    if (this.opts.backend.confirmStoredOutput && (carriesFile(frame) ||
+        (frame.type === 'task.status' && (frame.metadata?.['vicoop.runtime'] as { workspaceReset?: boolean })?.workspaceReset === true)))
+      run.requestOutputReceipt = true;
+    const reliableFrame = { ...frame,
+      ...(run.requestOutputReceipt && frame.type === 'task.complete' ? { requestOutputReceipt: true } : {}),
+      executionId: run.executionId, seq } as TaskUpFrame;
     const encoded = encodeFrame(reliableFrame);
     const bytes = Buffer.byteLength(encoded, 'utf8');
     const frameLimit = this.pendingFrameLimit();
@@ -806,7 +811,6 @@ export class Client {
 
     if (retentionEnabled) {
       this.pendingFrames.push({
-        fileScope: run.scope && carriesFile(frame) ? run.scope : undefined,
         taskId: frame.taskId,
         executionId: run.executionId,
         seq,
@@ -876,7 +880,6 @@ export class Client {
     this.pendingFrames = this.pendingFrames.filter((entry) => {
       if (entry.executionId !== executionId || entry.seq > acceptedSeq) return true;
       this.pendingBytes -= entry.bytes;
-      if (entry.fileScope) this.opts.backend.confirmFileDelivery?.(entry.fileScope, executionId);
       removed++;
       return false;
     });
@@ -1077,7 +1080,6 @@ export class Client {
     }
     const controller = new AbortController();
     const run: ClientRun = {
-      scope: frame.executionScope?.id,
       controller,
       suppressed: false,
       ...(frame.executionId !== undefined ? { executionId: frame.executionId } : {}),

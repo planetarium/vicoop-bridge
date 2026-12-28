@@ -1940,3 +1940,39 @@ test('Orca Bot assignments attest only a sole matching direct grant', async () =
     for await (const event of stream) void event;
   }
 });
+
+test('blocking send retains the workspace reset and confirms output only after a successful final write', async () => {
+  for (const fails of [false, true]) {
+    const { ws, sent } = makeWsCapture();
+    const registry = new Registry();
+    registry.registerAgent({ agentId: 'agent', clientId: 'client', ownerPrincipal: 'owner',
+      protocolCapabilities: ['caller-runtime-v1', EXECUTION_SCOPE_V1_CAPABILITY, CALLER_CONTEXT_V2_CAPABILITY, TASK_REPLAY_CAPABILITY],
+      agentCard: makeAgentCard(), allowedCallers: [], ws, connectedAt: 0 });
+    const store = noopTaskStore();
+    let committed = false;
+    Object.assign(store, { updateTask: async (_id: string, _update: unknown, options?: { requireCommit?: boolean }) => {
+      if (options?.requireCommit) {
+        assert.equal(sent.some(frame => parseDownFrame(frame).type === 'task.ack'), false);
+        if (fails) throw new Error('lost task store');
+        committed = true;
+      }
+    } });
+    const executor = new WSForwardingExecutor('agent', registry, store);
+    const task = { id: 'runtime-reset', contextId: 'context', status: { state: TaskState.SUBMITTED } } as Task;
+    const result = executor.execute(task, { role: 'user', messageId: 'm', parts: [{ text: 'hello' }],
+      metadata: { _principalId: 'apikey:alice' } });
+    const binding = registry.getBinding(task.id)!;
+    binding.requestOutputReceipt = true;
+    binding.nextClientSeq = 3;
+    const runtime = { workspaceReset: true, workspaceRestored: false, conversationReset: true };
+    binding.sink.pushStatus({ taskId: task.id, contextId: 'context', status: { state: TaskState.WORKING },
+      final: false, metadata: { 'vicoop.runtime': runtime } });
+    binding.sink.pushStatus({ taskId: task.id, contextId: 'context', status: { state: TaskState.COMPLETED }, final: true });
+    binding.sink.finish();
+    assert.deepEqual((await result).metadata?.['vicoop.runtime'], runtime);
+    const receipt = sent.map(frame => parseDownFrame(frame)).find(frame => frame.type === 'task.ack');
+    assert.equal(!!receipt, committed);
+    assert.equal(committed, !fails);
+    if (receipt) assert.match(receipt.storedCallerScope!, /^[a-f0-9]{64}$/);
+  }
+});

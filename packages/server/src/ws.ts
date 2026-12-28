@@ -645,6 +645,7 @@ function handleConnection(ws: WebSocket, req: IncomingMessage, opts: ServerWsOpt
         // the sink: the executor prices the task off the binding when it
         // consumes that event, and pushStatus only enqueues, so setting it
         // first makes the ordering unconditional.
+        if (frame.requestOutputReceipt) b.requestOutputReceipt = true;
         if (frame.usage !== undefined) b.usage = frame.usage;
         b.sink.pushStatus({
           taskId: frame.taskId,

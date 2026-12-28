@@ -59,6 +59,7 @@ export class CallerScopedBackend implements Backend {
   private closeAdmin?: () => Promise<void>;
   private capacityLevel = '';
   private stopped = false;
+  private shutdown = new AbortController();
   private readonly scheduler?: CallerExecutionScheduler;
   constructor(
     private agentId: string,
@@ -71,8 +72,11 @@ export class CallerScopedBackend implements Backend {
     });
   }
   async initialize(): Promise<void> {
-    for (const id of await this.pool.initialize())
-      this.entries.set(id, this.entry(true));
+    for (const id of await this.pool.initialize()) {
+      const entry = this.entry(true);
+      entry.quarantined = !!this.pool.store.removal(id);
+      this.entries.set(id, entry);
+    }
     this.warnCapacity();
     this.scheduleExpiry();
   }
@@ -120,16 +124,20 @@ export class CallerScopedBackend implements Backend {
   async removeIdle(id: string): Promise<void> {
     return this.serialize(() => this.removeEligible(id, 'operator'));
   }
-  private async removeEligible(id: string, reason: RemovalReason): Promise<void> {
+  private async removeEligible(id: string, reason: RemovalReason, signal?: AbortSignal): Promise<void> {
     const entry = this.entries.get(id);
     if (!entry || !this.eligible(id, entry)) throw new Error('Scope busy or incomplete');
     // Install the barrier before awaiting any I/O. Later requests wait for a fresh admission.
     this.removing.add(id);
     this.cancelIdle(entry);
+    let dismantling = false;
     try {
       await entry.tail;
       if (!this.eligible(id, entry)) throw new Error('Scope busy or incomplete');
-      await this.pool.validateRetainedStorage(id);
+      await this.pool.validateRetainedStorage(id, signal);
+      signal?.throwIfAborted();
+      if (this.stopped) throw new Error('Runtime stopped');
+      dismantling = true;
       for (const worker of [...entry.contextWorkers.values(), ...(entry.worker ? [entry.worker] : [])]) {
         if (!worker.healthy()) throw new Error('Caller cleanup uncertain');
         worker.backend.stop?.();
@@ -141,10 +149,13 @@ export class CallerScopedBackend implements Backend {
       this.entries.delete(id);
       this.warnCapacity();
     } catch (error) {
-      entry.quarantined = true;
+      if (dismantling) entry.quarantined = true;
       console.warn('Caller scope removal unconfirmed:', JSON.stringify({ scope: id, reason }));
       throw error;
-    } finally { this.removing.delete(id); }
+    } finally {
+      this.removing.delete(id);
+      if (!dismantling) this.armIdle(id, entry);
+    }
   }
   private scheduleExpiry() {
     const timeout = this.pool.options.retention?.expireAfterMs;
@@ -361,30 +372,84 @@ export class CallerScopedBackend implements Backend {
         this.fail(task, emit, 'runtime_capacity', 'Caller admission queue full');
         return;
       }
-      this.waitingAdmission++;
-      try {
-        const admitted = await this.serialize(async () => {
-          if (!this.stopped && !signal.aborted && !this.entries.has(id) && this.entries.size >= opts.maxScopes && opts.retention?.evictWhenFull) {
-            const victim = this.candidates(opts.retention.minIdleMs)[0];
-            if (victim) {
-              try { await this.removeEligible(victim.id, 'capacity'); } catch { /* Capacity stays charged. */ }
-            }
-          }
-          // Reserve the entry and increment its user count inside the admission barrier.
-          return { work: this.runAdmitted(id, task, emit, signal) };
-        });
-        return admitted.work;
-      } finally { this.waitingAdmission--; }
+      return this.waitForAdmission(id, task, emit, signal);
     }
     return this.runAdmitted(id, task, emit, signal);
   }
-  private async runAdmitted(id: string, task: TaskAssignFrame, emit: Emit, signal: AbortSignal): Promise<void> {
+  private async waitForAdmission(id: string, task: TaskAssignFrame, emit: Emit, signal: AbortSignal) {
+    const opts = this.pool.options;
+    const deadline = Date.now() + (opts.concurrency?.queueTimeoutMs ?? opts.taskTimeoutMs);
+    const timeout = new AbortController();
+    const timer = setTimeout(() => timeout.abort(), Math.max(0, deadline - Date.now()));
+    const waiting = AbortSignal.any([signal, timeout.signal, this.shutdown.signal]);
+    this.waitingAdmission++;
+    const admission = this.serialize(async () => {
+      let release: (() => void) | undefined;
+      let legacySlot = false;
+      try {
+        waiting.throwIfAborted();
+        if (!this.entries.has(id) && this.entries.size >= opts.maxScopes && opts.retention?.evictWhenFull) {
+          if ((await this.pool.store.preparation(id))?.ready === false) {
+            this.fail(task, emit, 'runtime_setup_pending', 'Your environment is awaiting setup');
+            return;
+          }
+          if (this.scheduler) {
+            // Obtain actual scheduler capacity before committing to data deletion.
+            release = await this.scheduler.acquire(id, this.contextKey(id, task.contextId), waiting);
+          } else if (this.pending >= opts.maxScopes + opts.queueLimit) {
+            throw new CallerQueueFullError();
+          } else {
+            this.pending++;
+            legacySlot = true;
+          }
+          for (const candidate of this.candidates(opts.retention.minIdleMs)) {
+            waiting.throwIfAborted();
+            if (this.entries.has(id) || this.entries.size < opts.maxScopes) break;
+            const used = this.pool.store.lastUsed(candidate.id);
+            if (used === null || Date.now() - used < opts.retention.minIdleMs) continue;
+            try {
+              await this.removeEligible(candidate.id, 'capacity', waiting);
+              break;
+            } catch {
+              // An unavailable/mounted candidate may be skipped. A committed
+              // deletion still owns its slot and must be recovered first.
+              if (this.pool.store.removal(candidate.id)) break;
+            }
+          }
+        }
+        waiting.throwIfAborted();
+        if (legacySlot) { this.pending--; legacySlot = false; }
+        const work = this.runAdmitted(id, task, emit, signal, release, deadline);
+        release = undefined;
+        return { work };
+      } finally {
+        if (legacySlot) this.pending--;
+        release?.();
+        this.waitingAdmission--;
+      }
+    });
+    try {
+      const admitted = await abortable(admission, waiting);
+      clearTimeout(timer);
+      return admitted?.work;
+    } catch (error) {
+      const expired = timeout.signal.aborted;
+      this.fail(task, emit, error instanceof CallerQueueFullError ? 'runtime_capacity' :
+        expired ? (this.scheduler ? 'runtime_queue_timeout' : 'runtime_timeout') : 'runtime_canceled',
+        expired ? 'Caller admission timed out' : 'Caller admission canceled or queue full');
+    } finally { clearTimeout(timer); }
+  }
+  private contextKey(id: string, contextId: string) {
+    return createHash('sha256').update(JSON.stringify([id, contextId])).digest('hex');
+  }
+  private async runAdmitted(id: string, task: TaskAssignFrame, emit: Emit, signal: AbortSignal, schedulerLease?: () => void, deadline?: number): Promise<void> {
     if (this.stopped || signal.aborted) {
+      schedulerLease?.();
       this.fail(task, emit, 'runtime_stopped', 'Caller runtime stopped');
       return;
     }
     this.pool.store.touch(id);
-    if (this.scheduler) return this.executeConcurrent(id, task, emit, signal);
+    if (this.scheduler) return this.executeConcurrent(id, task, emit, signal, schedulerLease);
     const opts = this.pool.options;
     if (this.pending >= opts.maxScopes + opts.queueLimit) {
       this.fail(task, emit, 'runtime_capacity', 'Caller queue full');
@@ -414,16 +479,14 @@ export class CallerScopedBackend implements Backend {
       return;
     }
     // Scope+context is never a filesystem path or a caller-controlled backend identifier.
-    const context = createHash('sha256')
-      .update(JSON.stringify([id, task.contextId]))
-      .digest('hex');
+    const context = this.contextKey(id, task.contextId);
     const controller = new AbortController();
     this.controllers.add(controller);
     this.pending++;
     entry.users++;
     this.cancelIdle(entry);
     let phase = 'queue';
-    const deadlineMs = opts.taskTimeoutMs;
+    const deadlineMs = deadline === undefined ? opts.taskTimeoutMs : Math.max(1, deadline - Date.now());
     const abort = () => cancelRuntime(controller, cancellationSource(signal));
     const stopObserving = observeCancellation(controller.signal, task.taskId, () => ({ phase, deadlineMs }));
     signal.addEventListener('abort', abort, { once: true });
@@ -672,19 +735,21 @@ export class CallerScopedBackend implements Backend {
       this.controllers.delete(controller);
     }
   }
-  private async executeConcurrent(id: string, task: TaskAssignFrame, emit: Emit, signal: AbortSignal): Promise<void> {
+  private async executeConcurrent(id: string, task: TaskAssignFrame, emit: Emit, signal: AbortSignal, lease?: () => void): Promise<void> {
     const opts = this.pool.options;
     let entry = this.entries.get(id);
     if (!entry) {
       if (this.entries.size >= opts.maxScopes) {
+        lease?.();
         this.fail(task, emit, 'runtime_capacity', 'Retained caller capacity reached');
         return;
       }
       entry = this.entry();
       this.entries.set(id, entry);
     }
-    const context = createHash('sha256').update(JSON.stringify([id, task.contextId])).digest('hex');
+    const context = this.contextKey(id, task.contextId);
     if (entry.quarantined || entry.failedContexts.has(context)) {
+      lease?.();
       this.fail(task, emit, 'runtime_quarantined', 'Caller context requires offline recovery');
       return;
     }
@@ -709,7 +774,7 @@ export class CallerScopedBackend implements Backend {
         metadata: { 'vicoop.runtime': { phase } } });
     }, 5000);
     try {
-      release = await this.scheduler!.acquire(id, context, controller.signal);
+      release = lease ?? await this.scheduler!.acquire(id, context, controller.signal);
       clearTimeout(timer);
       deadlineMs = opts.taskTimeoutMs;
       timer = setTimeout(() => cancelRuntime(controller, 'task_deadline'), deadlineMs);
@@ -811,15 +876,19 @@ export class CallerScopedBackend implements Backend {
     }
   }
   holdFileDelivery(id: string, execution: string) { this.pool.store.holdFileDelivery(id, execution); }
-  confirmFileDelivery(id: string, execution: string) { this.pool.store.confirmFileDelivery(id, execution); }
+  confirmStoredOutput(id: string, execution: string) { this.pool.store.confirmStoredOutput(id, execution); }
   private notifyReset(id: string, task: TaskAssignFrame, emit: Emit) {
     emit({ type: 'task.status', taskId: task.taskId,
-      status: { state: 'working', timestamp: new Date().toISOString() },
+      status: { state: 'working', timestamp: new Date().toISOString(), message: {
+        role: 'agent', messageId: `${task.executionId}-workspace-reset`,
+        parts: [{ kind: 'text', text: 'Your previous workspace was removed. This request starts with a new workspace.' }],
+      } },
       metadata: { 'vicoop.runtime': { workspaceReset: true, workspaceRestored: false, conversationReset: true } } });
-    this.pool.store.acknowledgeReset(id);
+    this.pool.store.noteReset(id, task.executionId!);
   }
   stop() {
     this.stopped = true;
+    this.shutdown.abort();
     clearTimeout(this.expiry);
     for (const entry of this.entries.values()) this.cancelIdle(entry);
     for (const controller of this.controllers) cancelRuntime(controller, 'runtime_stop');

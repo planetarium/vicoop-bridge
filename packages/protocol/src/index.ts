@@ -476,6 +476,7 @@ export const TaskCompleteFrame = z.object({
   seq: z.number().int().nonnegative().optional(),
   status: TaskStatus,
   usage: TaskUsage.optional(),
+  requestOutputReceipt: z.literal(true).optional(),
 });
 
 export const TaskFailFrame = z.object({
@@ -678,6 +679,8 @@ export const TaskAckFrame = z.object({
   taskId: z.string(),
   executionId: z.string().min(1).max(128),
   acceptedSeq: z.number().int().nonnegative(),
+  // Optional second receipt issued only after the successful output is persisted.
+  storedCallerScope: z.string().regex(/^[a-f0-9]{64}$/).optional(),
 });
 
 export const PingFrame = z.object({ type: z.literal('ping') });

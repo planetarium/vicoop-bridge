@@ -581,6 +581,10 @@ test('an interrupted volume removal stays charged until restart confirms every r
   assert.equal(first.store.removal(id), 'operator');
   assert.equal((await first.store.scopes()).length, 2);
   await first.close();
+  const stillBlocked = new DockerCallerRuntimePool('claude', options, 'agent', run);
+  assert.deepEqual((await stillBlocked.initialize()).sort(), [id, other].sort());
+  assert.equal(stillBlocked.store.removal(id), 'operator');
+  await stillBlocked.close();
   block = false;
   const restarted = new DockerCallerRuntimePool('claude', options, 'agent', run);
   assert.deepEqual(await restarted.initialize(), [other]);

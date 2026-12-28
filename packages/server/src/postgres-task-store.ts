@@ -530,7 +530,7 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
   //     nonblocking send, the final task of a blocking one) — except inside a
   //     streaming request, where the SDK writes once per event and reads only
   //     `status` off the result (see artifact-read-scope.ts).
-  async updateTask(taskId: string, update: TaskUpdate, options?: { readBack?: boolean }): Promise<Task> {
+  async updateTask(taskId: string, update: TaskUpdate, options?: { readBack?: boolean; requireCommit?: boolean }): Promise<Task> {
     const readBack = options?.readBack;
     // read-modify-write must be serialized per task row. Two concurrent
     // updateTask calls for the same taskId (e.g. executeStream's terminal
@@ -643,6 +643,7 @@ export class PostgresTaskStore implements ContextAwareTaskStore {
         writer.persistedArtifactsRevision = Math.max(writer.persistedArtifactsRevision ?? 0, snapshotRevision);
       }
       if (skipped) {
+        if (options?.requireCommit) throw new Error('Caller output was not committed');
         logEvent('task_store_stale_execution_write', {
           taskId, reason: skipped.reason, dispatchId: writer?.dispatchId ?? null,
           executionId: writer?.executionId ?? null, currentDispatchId: skipped.current,
