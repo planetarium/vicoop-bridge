@@ -346,7 +346,7 @@ async function exerciseConversation(kind: 'claude' | 'codex', runtime: CallerRun
   const start = () => createCallerRuntime({ kind, agentId, config, codex: { now },
     claude: { now, model: 'haiku', settings: { sandbox: { failIfUnavailable: false } } } });
   let backend = await start();
-  const request = async (principalId: string, contextId: string, text: string, expectFailure = false) => {
+  const request = async (principalId: string, contextId: string, text: string, expectFailure = false, duringHandshake?: () => void) => {
     const id = scopeDigest(agentId, principalId);
     const frames: UpFrame[] = [];
     const executionId = randomUUID();
@@ -354,7 +354,13 @@ async function exerciseConversation(kind: 'claude' | 'codex', runtime: CallerRun
       executionScope: { policy: 'direct-principal-v1', principalId, id, agentId },
       caller: { principal: { id: principalId }, attestations: [] }, message: {
         role: 'user', messageId: randomUUID(), parts: [{ kind: 'text', text }] } },
-    f => frames.push(f), AbortSignal.timeout(120_000));
+    f => {
+      frames.push(f);
+      if (duringHandshake && f.type === 'task.status' && !f.callerOutputId && f.status.state === 'working') {
+        duringHandshake();
+        duringHandshake = undefined;
+      }
+    }, AbortSignal.timeout(120_000));
     assert.equal(frames.at(-1)?.type, expectFailure ? 'task.fail' : 'task.complete', JSON.stringify(frames.at(-1)));
     const notice = frames.find(f => f.type === 'task.status' && f.callerOutputId);
     const answer = frames.flatMap(f => f.type === 'task.artifact' && !f.artifact.name?.includes('reasoning')
@@ -398,10 +404,17 @@ async function exerciseConversation(kind: 'claude' | 'codex', runtime: CallerRun
       assert.ok(other.notice?.callerOutputId, 'a sibling has its own durable restore receipt');
       assert.equal(next.notice, undefined);
       assert.equal(next.answer, alice);
-      await request('alice', 'same', 'discard the fixture transcript');
       const otherCaller = await request('bob', 'same', recall);
       assert.equal(otherCaller.answer, bob);
-      const fresh = await request('alice', 'same', recall);
+      const loss = await request('alice', 'same', 'simulate transient model failure and lose transcript', true);
+      assert.ok(loss.notice?.callerOutputId);
+      let delivered = false;
+      const fresh = await request('alice', 'same', recall, false, () => {
+        delivered = true;
+        backend.confirmStoredOutput(loss.id, loss.executionId, loss.notice!.callerOutputId!);
+      });
+      assert.ok(delivered, 'late ACK arrived during the next execution');
+      assert.notEqual(fresh.notice?.callerOutputId, loss.notice.callerOutputId);
       assert.equal(fresh.answer, 'EMPTY');
       assert.deepEqual(fresh.notice?.metadata?.['vicoop.runtime'],
         { archiveRestored: true, workspaceRestored: true, conversationReset: true });

@@ -1,6 +1,6 @@
 import { listenCallerAdmin } from './caller-runtime-control.js';
 import { CallerArchiveBackupError, CallerArchiveUnavailableError } from './caller-archives.js';
-import type { RemovalReason } from './caller-runtime-store.js';
+import type { CallerRuntimeStore, RemovalReason } from './caller-runtime-store.js';
 import { managedDelivery } from './managed-files.js';
 import { cancelRuntime, cancellationSource, observeCancellation } from './runtime-cancellation.js';
 import { callerFailureDiagnostic } from './caller-runtime-diagnostics.js';
@@ -970,32 +970,30 @@ export class CallerScopedBackend implements Backend {
     const layout = this.scheduler ? 'context' : 'shared';
     const workspaceContext = this.scheduler ? context : undefined;
     const restored = persist ? store.restoredConversation(id, context, layout) : undefined;
-    if (restored) store.renewConversationNotice(id, context);
-    const noticePending = !!store.restoreReceipt(id, workspaceContext, context) || store.workspaceReset(id);
-    if (!persist && !noticePending) return;
+    const notice = store.claimConversationNotice(id, context, !!this.scheduler, !!restored);
+    if (!persist && !notice) return;
     let selected = false;
     // The admission lease serializes a context. Fence late callbacks after cancellation
     // so a stopped worker cannot modify a later allocation or deliver its notice.
     return {
-      noticePending,
+      noticePending: !!notice,
       restored,
       clear() { signal.throwIfAborted(); if (persist) store.setConversation(id, context, layout); },
       save(binding) { signal.throwIfAborted(); if (persist) store.setConversation(id, context, layout, binding); },
       selected: resumed => {
         signal.throwIfAborted();
         selected = true;
-        if (noticePending)
-          this.notifyWorkspace(id, task, emit, !resumed, workspaceContext, context);
+        if (notice) this.notifyWorkspace(id, task, emit, !resumed, workspaceContext, notice);
       },
       finish: () => {
-        if (!selected && noticePending)
-          this.notifyWorkspace(id, task, emit, undefined, workspaceContext, context);
+        if (!selected && notice) this.notifyWorkspace(id, task, emit, undefined, workspaceContext, notice);
       },
     };
   }
-  private notifyWorkspace(id: string, task: TaskAssignFrame, emit: Emit, conversationReset: boolean | undefined, context?: string, conversation?: string) {
-    const notice = this.pool.store.restoreReceipt(id, context, conversation);
-    const workspaceReset = this.pool.store.workspaceReset(id);
+  private notifyWorkspace(id: string, task: TaskAssignFrame, emit: Emit, conversationReset: boolean | undefined, context?: string,
+    snapshot?: ReturnType<CallerRuntimeStore['claimConversationNotice']>) {
+    const notice = snapshot ? snapshot.archive : this.pool.store.restoreReceipt(id, context);
+    const workspaceReset = snapshot?.workspaceReset ?? this.pool.store.workspaceReset(id);
     if (notice) {
       emit({ type: 'task.status', taskId: task.taskId, // A pending handshake can report file recovery. Its receipt must never
         // acknowledge the later, conclusive conversation outcome.
@@ -1010,7 +1008,7 @@ export class CallerScopedBackend implements Backend {
       return true;
     }
     if (!workspaceReset) return false;
-    emit({ type: 'task.status', taskId: task.taskId, callerOutputId: conversationReset === undefined ? randomUUID() : this.pool.store.resetReceipt(id),
+    emit({ type: 'task.status', taskId: task.taskId, callerOutputId: conversationReset === undefined ? randomUUID() : snapshot?.receipt ?? this.pool.store.resetReceipt(id),
       status: { state: 'working', timestamp: new Date().toISOString(), message: {
         role: 'agent', messageId: `${task.executionId}-workspace-reset`,
         parts: [{ kind: 'text', text: 'Your previous workspace was permanently removed. Files and conversation history from that workspace are unavailable.' }],

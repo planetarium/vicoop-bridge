@@ -88,6 +88,13 @@ test('verified archive is the only generation eligible for restore, expiry or co
   assert.equal(store.restoreReceipt(id)?.receipt, receipt);
   store.confirmStoredOutput(id, 'execution', receipt);
   assert.equal(store.restoreReceipt(id), undefined);
+  const firstAttempt = store.claimConversationNotice(id, context, true, true)!;
+  const retry = store.claimConversationNotice(id, context, true, true)!;
+  assert.notEqual(retry.receipt, firstAttempt.receipt);
+  store.confirmStoredOutput(id, 'prior-turn', firstAttempt.receipt);
+  assert.equal(store.restoreReceipt(id, context, context)?.receipt, retry.receipt);
+  store.confirmStoredOutput(id, 'retry', retry.receipt);
+  assert.equal(store.restoreReceipt(id, context, context), undefined);
   await archives.collect();
   assert.deepEqual(await readdir(join(dir, 'archives')), []);
   store.resetConversations(id);

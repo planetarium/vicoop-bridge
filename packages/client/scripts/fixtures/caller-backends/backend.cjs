@@ -12,7 +12,6 @@ function execute(session,resumed,prompt) {
  const label = prompt.match(/memorize (CODE-[a-f0-9-]+)/)?.[1];
  if(label) fs.writeFileSync(path,label);
  if(prompt.includes('recall the earlier code')) return fs.existsSync(path) ? fs.readFileSync(path,'utf8') : 'EMPTY';
- if(prompt.includes('discard the fixture transcript')) { fs.unlinkSync(path); return 'DISCARDED'; }
  if(!fs.existsSync(path)) fs.writeFileSync(path,session);
  if(label) return 'SAVED';
  const turn=fs.existsSync('/workspace/counter')?Number(fs.readFileSync('/workspace/counter','utf8'))+1:1;
@@ -81,6 +80,7 @@ process.stdin.on('data',chunk=>{
    if(line.includes('simulate silent startup')) { process.stdin.destroy();continue; }
    send({type:'system',subtype:'init',session_id:session});
    if(line.includes('simulate transient model failure')) {
+     if(line.includes('lose transcript')) fs.unlinkSync(home+'/'+session);
      send({type:'result',subtype:'error_during_execution',is_error:true,result:'fixture temporary failure'});
      process.exitCode=1;process.stdin.destroy();continue;
    }
@@ -106,6 +106,7 @@ process.stdin.on('data',chunk=>{
     }
     const turnId=randomUUID();reply({turn:{id:turnId,status:'inProgress'}});
     if(JSON.stringify(m.params).includes('simulate transient model failure')) {
+      if(JSON.stringify(m.params).includes('lose transcript')) fs.unlinkSync(home+'/'+session);
       setTimeout(()=>send({method:'turn/completed',params:{threadId:session,turn:{id:turnId,status:'failed',
         error:{message:'fixture temporary failure'},items:[]}}}),10);
       break;

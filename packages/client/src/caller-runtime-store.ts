@@ -432,12 +432,23 @@ export class CallerRuntimeStore {
       .get(id, context, layout) as { binding: string | null } | undefined;
     if (row?.binding) return Binding.nullable().catch(null).parse(JSON.parse(row.binding)) ?? undefined;
   }
-  renewConversationNotice(id: string, context: string) {
-    // A prior request may have acknowledged its native resume before its model
-    // turn failed. The still-pending restored binding gets a new receipt on retry.
-    const parent = this.restoreReceipt(id)?.receipt ?? randomUUID();
-    this.db().prepare('INSERT OR IGNORE INTO conversation_notices VALUES (?,?,?,?,1)')
-      .run(id, context, parent, randomUUID());
+  claimConversationNotice(id: string, context: string, separateWorkspace: boolean, restoredBinding: boolean) {
+    const archive = this.restoreReceipt(id, separateWorkspace ? context : undefined, context);
+    const workspaceReset = this.workspaceReset(id);
+    if (!archive && !restoredBinding && !workspaceReset) return;
+    // Take a snapshot for this execution before entering the native handshake.
+    // An ACK for a preceding or sibling turn can retire the scope-wide notice,
+    // but cannot consume this turn's as-yet unknown conversation outcome.
+    const receipt = randomUUID();
+    if (archive || restoredBinding) {
+      const parent = this.restoreReceipt(id)?.receipt ?? randomUUID();
+      const workspaceRestored = archive?.workspaceRestored ?? true;
+      this.db().prepare('INSERT OR REPLACE INTO conversation_notices VALUES (?,?,?,?,?)')
+        .run(id, context, parent, receipt, Number(workspaceRestored));
+      return { archive: { receipt, workspaceRestored }, workspaceReset, receipt };
+    }
+    this.db().prepare('UPDATE workspace_resets SET receipt=? WHERE id=?').run(receipt, id);
+    return { archive: undefined, workspaceReset, receipt };
   }
   setConversation(id: string, context: string, layout: string, binding?: z.infer<typeof Binding>) {
     this.db().prepare('INSERT OR REPLACE INTO caller_conversations VALUES (?,?,?,?,0)')
